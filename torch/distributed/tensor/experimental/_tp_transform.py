@@ -238,9 +238,13 @@ def _mark_sharding(
                         op_schema,
                     )
                 else:
-                    output_sharding = DTensor._op_dispatcher.sharding_propagator.propagate_op_sharding(  # type: ignore[assignment]
-                        op_schema,
+                    # Not cached: without schema info the cache key leaves out the
+                    # non-tensor args, which the rewritten args applied to the node
+                    # below depend on.
+                    output_sharding = (
+                        sharding_propagator.propagate_op_sharding_non_cached(op_schema)
                     )
+                    _apply_rewritten_args(node, output_sharding)
                 placement_strategies[node] = OpSpec(
                     # pyrefly: ignore [bad-argument-type]
                     output_specs=_get_output_spec_from_output_sharding(output_sharding),
@@ -256,6 +260,31 @@ def _mark_sharding(
         else:
             raise RuntimeError(f"op code {node.op} not supported")
     return placement_strategies
+
+
+def _apply_rewritten_args(node: Node, output_sharding: OutputSharding) -> None:
+    """
+    Make ``node`` call the op and non-tensor args that sharding propagation rewrote
+    for local shards (e.g. squeeze dims or view shapes), as DTensor dispatch does.
+    Symbolic rewritten args are not graph values, so such nodes are left unchanged.
+    """
+    schema = output_sharding.redistribute_schema
+    if not output_sharding.use_val_from_redistribute_schema or schema is None:
+        return
+    if pytree.tree_any(lambda a: isinstance(a, torch.SymInt), schema.args_schema):
+        return
+
+    def has_spec(arg: object) -> bool:
+        return pytree.tree_any(lambda a: isinstance(a, DTensorSpec), arg)
+
+    node.target = schema.op
+    node.args = tuple(
+        node.args[i] if has_spec(arg) else arg
+        for i, arg in enumerate(schema.args_schema)
+    )
+    node.kwargs = {
+        k: node.kwargs[k] if has_spec(v) else v for k, v in schema.kwargs_schema.items()
+    }
 
 
 def _get_output_spec_from_output_sharding(

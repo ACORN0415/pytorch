@@ -29,6 +29,7 @@ from torch.distributed.tensor._ops.utils import (
 )
 from torch.distributed.tensor.placement_types import (
     _defer_symbolic_equality_assert,
+    _MaskPartial,
     _StridedShard,
     Partial,
     Placement,
@@ -590,6 +591,30 @@ def dim_squeeze(shape: Shape, dim: DimsType | None = None) -> DimMap:
     )
 
 
+def dim_squeeze_copy(shape: Shape, dim: DimsType | None = None) -> DimMap:
+    """Drops the candidate dims proven to have global size 1; keeps size-0 dims.
+
+    Above 64 dims the local call cannot be rewritten to ``squeeze_copy.dims``, so
+    kept candidates become ``NewDim``s, which replicates their shards.
+    """
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+    ndim = len(shape)
+    if dim is None:
+        candidates = set(range(ndim))
+    elif isinstance(dim, int):
+        candidates = {normalize_dim(dim, ndim)}
+    else:
+        candidates = set(normalize_dims(dim, ndim))
+    dim_map: list[DimSpec] = []
+    for i, s in enumerate(shape):
+        if i not in candidates:
+            dim_map.append(InputDim(i))
+        elif not guard_or_false(s == 1):
+            dim_map.append(NewDim(s) if ndim > 64 else InputDim(i))
+    return tuple(dim_map)
+
+
 def dim_unsqueeze(ndim: int, dim: int) -> DimMap:
     dims = tuple(InputDim(i) for i in range(ndim))
     if dim < 0:
@@ -642,6 +667,7 @@ dim_maps: dict[Callable[..., torch.Tensor], Callable[..., DimMap]] = {
     Tensor.repeat: lambda self, *sizes: dim_repeat(self.ndim, sizes),
     torch.reshape: lambda input, shape: view_groups(input.shape, shape),
     torch.squeeze: lambda input, dim=None: dim_squeeze(input.shape, dim),
+    torch.squeeze_copy: lambda input, dim=None: dim_squeeze_copy(input.shape, dim),
     torch.tile: lambda input, dims: dim_tile(input.ndim, dims),
     torch.transpose: lambda input, dim0, dim1: dim_transpose(input.ndim, dim0, dim1),
     torch.unsqueeze: lambda input, dim: dim_unsqueeze(input.ndim, dim),
@@ -1364,11 +1390,58 @@ class _ViewShardingPropagator:
         return _StridedShard(tgt_shard_dim, split_factor=p.split_factor), new_shapes
 
 
+def _replicate_out_of_order_shards(spec: DTensorSpec) -> tuple[Placement, ...]:
+    """Replicates the shards that the default shard order cannot express."""
+    placements = list(spec.placements)
+    for entry in spec.shard_order or ():
+        mesh_dims = entry.mesh_dims
+        run = 1
+        while run < len(mesh_dims) and mesh_dims[run - 1] < mesh_dims[run]:
+            run += 1
+        for mesh_dim in mesh_dims[run:]:
+            placements[mesh_dim] = Replicate()
+    return tuple(placements)
+
+
+def _reduce_masks_of_dropped_dims(
+    placements: Sequence[Placement], rules: DimMap, ndim: int, strict_view: bool
+) -> tuple[Placement, ...]:
+    """Replicates each _MaskPartial whose mask covers an input dim the view drops.
+
+    The mask covers the leading dims of the local tensor (all of them for gather,
+    all but the last for embedding), so it cannot pass through such a view.
+    """
+    kept: set[int] = set()
+    specs = list(rules)
+    while specs:
+        spec = specs.pop()
+        if isinstance(spec, InputDim):
+            kept.add(spec.input_dim)
+        specs.extend(spec.inputs())
+    dropped = set(range(ndim)) - kept
+    out = list(placements)
+    for i, p in enumerate(placements):
+        if not dropped or not isinstance(p, _MaskPartial):
+            continue
+        mask = p.mask_buffer.data
+        if min(dropped) < (ndim if mask is None else mask.ndim):
+            if strict_view:
+                raise RuntimeError(
+                    "A view cannot drop a dim covered by a pending masked reduction "
+                    "(_MaskPartial, e.g. from a row-sharded embedding); redistribute "
+                    "the input first."
+                )
+            out[i] = Replicate()
+    return tuple(out)
+
+
 def register_op_strategy_map(
     aten_op_overload: torch._ops.OpOverload,
     local_op_name: Callable[..., torch.Tensor],
     schema_info: RuntimeSchemaInfo | None = None,
     strict_view: bool = False,
+    *,
+    replicate_out_of_order_shards: bool = False,
 ) -> None:
     """
     Helper that registers strategies for view-like operators that follow a pattern:
@@ -1378,6 +1451,8 @@ def register_op_strategy_map(
     strict_view: if True, we will error out if the view-operation would require resharding the input.
        Currently, this should be set to 'true' for any "view" ops.
        We could diverge behavior for "reshape" ops which could perform a redistribute implicitly.
+    replicate_out_of_order_shards: if True, replicate input shards outside the
+       default shard order.
     """
     dim_map: Callable[..., DimMap] = dim_maps[local_op_name]
 
@@ -1394,9 +1469,16 @@ def register_op_strategy_map(
         output_strategy = OpStrategy([])
         for input_placement_strategy in input_strategy.strategies:
             input_src_spec = input_placement_strategy.output_spec
-
+            input_src_placements = (
+                _replicate_out_of_order_shards(input_src_spec)
+                if replicate_out_of_order_shards
+                else input_src_spec.placements
+            )
+            input_src_placements = _reduce_masks_of_dropped_dims(
+                input_src_placements, rules, len(global_in_shape), strict_view
+            )
             input_tgt_placements, output_placements = propagate_shape_and_sharding(
-                input_src_spec.placements,
+                input_src_placements,
                 tuple(global_in_shape),
                 rules,
                 mesh.shape,
@@ -1458,6 +1540,23 @@ register_op_strategy_map(
     torch.squeeze,
     schema_info=RuntimeSchemaInfo(1),
     strict_view=True,
+)
+register_op_strategy_map(
+    aten.squeeze_copy.default,
+    torch.squeeze_copy,
+    replicate_out_of_order_shards=True,
+)
+register_op_strategy_map(
+    aten.squeeze_copy.dim,
+    torch.squeeze_copy,
+    schema_info=RuntimeSchemaInfo(1),
+    replicate_out_of_order_shards=True,
+)
+register_op_strategy_map(
+    aten.squeeze_copy.dims,
+    torch.squeeze_copy,
+    schema_info=RuntimeSchemaInfo(1),
+    replicate_out_of_order_shards=True,
 )
 register_op_strategy_map(
     aten.view.default,

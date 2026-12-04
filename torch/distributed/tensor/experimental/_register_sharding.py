@@ -106,16 +106,16 @@ def register_sharding(op: OpOverload | list[OpOverload]):
         def derive_schema_info(op):
             # NOTE: without user directly providing RuntimeSchemaInfo, for now
             #       we create it in a conservative fashion as follows:
-            #       1. let static_argnum be the first int argument
-            #       2. let static_kwargkey include all the int type kwargs
+            #       1. let static_argnum be the first int or int[] argument
+            #       2. let static_kwargkey include all the int and int[] type kwargs
             #       3. always set needs_pytree=True
             static_argnum = 100
             static_kwargkey: list[str] = []
             for i, arg in enumerate(op._schema.arguments):
-                if isinstance(arg.type, torch.IntType) or (
-                    isinstance(arg.type, torch.OptionalType)
-                    and isinstance(arg.type.getElementType(), torch.IntType)
-                ):
+                arg_type = arg.type
+                if isinstance(arg_type, (torch.OptionalType, torch.ListType)):
+                    arg_type = arg_type.getElementType()
+                if isinstance(arg_type, torch.IntType):
                     static_argnum = min(i, static_argnum)
                     if arg.kwarg_only:
                         static_kwargkey.append(arg.name)
