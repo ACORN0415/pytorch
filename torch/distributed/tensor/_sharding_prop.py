@@ -426,6 +426,14 @@ class ShardingPropagator:
             OpOverload,
             Callable[[list[DTensorSpec], OpSchema], OpSchema],
         ] = {}
+        # Per-op check of the strategy _select_min_cost_strategy selected: called
+        # with the op schema, the costed candidates and the selected OpSpec, it
+        # returns one of the candidates or raises. It runs only for OpStrategy
+        # results (not TupleStrategy children or op_to_rules), and its result is
+        # cached per sharding cache key. Populated by op modules.
+        self._op_to_selected_strategy_check: dict[
+            OpOverload, Callable[[OpSchema, OpStrategy, OpSpec], OpSpec]
+        ] = {}
         # squeeze ops that need dim arg rewritten to only globally-singleton dims
         self.squeeze_op_to_dims_variant: dict[OpOverload, OpOverload] = {
             aten.squeeze.default: aten.squeeze.dims,
@@ -815,6 +823,9 @@ class ShardingPropagator:
                 _propagate_use_strided_shard_flag(op_strategy, op_schema)
                 # single Op strategy
                 output_strategy = _select_min_cost_strategy(op_strategy, op_schema)
+                check = self._op_to_selected_strategy_check.get(op_schema.op)
+                if check is not None:
+                    output_strategy = check(op_schema, op_strategy, output_strategy)
 
                 # check if we need to redistribute the input
                 needs_redistribute = False
