@@ -8241,6 +8241,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 config.incremental_autotune_max_dispatches
             )
 
+        if per_kernel_reduction_order():
+            inductor_meta["per_kernel_reduction_order"] = True
+
         if config.triton.reduction_rule_group:
             inductor_meta["reduction_rule_group"] = True
 
