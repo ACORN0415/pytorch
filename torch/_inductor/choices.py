@@ -1058,13 +1058,16 @@ class InductorChoices:
         )
         if (
             config.triton.nested_reduction
+            and not is_mix_order_reduction
             and node1.is_reduction()
             and node2.is_reduction()
             and node1.get_operation_names() & node2.ancestors
         ):
             # Dependent reductions of different sizes get the lower nested
-            # score, including a mix-order pair whose outer side reads row-side
-            # tiles (see FusedMixOrderReductions.sub_node_can_fuse).
+            # score. A mix-order pair whose outer side reads row-side tiles
+            # (FusedMixOrderReductions.forwarded_buffers) is scored as the other
+            # mix-order pairs, so nested_reduction does not decide between it
+            # and another partner of the row side.
             _, (_, rnumel1) = node1.group
             _, (_, rnumel2) = node2.group
             if not V.graph.sizevars.statically_known_equals(rnumel1, rnumel2):

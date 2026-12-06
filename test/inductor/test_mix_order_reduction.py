@@ -2102,6 +2102,24 @@ class _JoinAfterPairing(InductorChoices):
         return super().can_fuse(scheduler, node1, node2, shared_data_score)
 
 
+class _DependentPairsLast(InductorChoices):
+    """
+    Score dependent reduction pairs below the others, so that db pairs with the
+    row side before dw, which reads the row side's tile, and dw joins after.
+    """
+
+    @staticmethod
+    def score_fusion(scheduler, node1, node2):
+        score = InductorChoices.score_fusion(scheduler, node1, node2)
+        if (
+            node1.is_reduction()
+            and node2.is_reduction()
+            and node1.get_operation_names() & node2.ancestors
+        ):
+            score.node_type_score = -1
+        return score
+
+
 def run_and_get_mix_order_kernels(fn, *args):
     """Runs fn; returns its result and the sources of its mix-order kernels."""
     result, kernels = utils.run_and_get_kernels(fn, *args)
@@ -2820,19 +2838,23 @@ class MixOrderReductionRowGroupsTest(TestBase):
 
         self.check_row_groups(f, self.cat_inputs(), 1, tol=(2e-2, 1e-3, 2e-2))
 
+    @parametrize("db_first", (False, True))
     @parametrize(
         "shape, forwarded", (((1024, 144, 128), True), ((8192, 8, 128), False))
     )
-    def test_row_groups_forwarded_tile_with_bias_grad(self, shape, forwarded):
-        # db pairs with the row side first, as it reads only inputs; dw, which
-        # reads only the tile, then joins as another partner of the row side,
-        # with the thresholds of a first pairing.
+    def test_row_groups_forwarded_tile_with_bias_grad(self, shape, forwarded, db_first):
+        # Whichever of dw (reads only the tile) and db (reads only inputs) pairs
+        # with the row side first, the other joins as another partner of the row
+        # side, with the thresholds of a first pairing.
         B, G, F = shape
         sizes = (G // 2 - 4, 4, G // 2 - 4, 4) if G >= 16 else (3, 1, 3, 1)
         args = self.cat_inputs(B=B, F=F, sizes=sizes)
-        (kernel,) = self.check_row_groups(
-            _row_groups_rms_norm_bwd_with_bias, args, 1, tol=self.dx_tol(3)
-        )
+        with V.set_choices_handler(
+            _DependentPairsLast() if db_first else InductorChoices()
+        ):
+            (kernel,) = self.check_row_groups(
+                _row_groups_rms_norm_bwd_with_bias, args, 1, tol=self.dx_tol(3)
+            )
         self.assertEqual(len(self.kernel_outputs(kernel)), 1 if forwarded else 2)
 
     @parametrize(
@@ -2843,9 +2865,9 @@ class MixOrderReductionRowGroupsTest(TestBase):
         ),
     )
     def test_row_groups_bias_grad_dw_pairs_first(self, shape, nested):
-        # Without nested_reduction, or when dw's split reduces as many elements
-        # as a row, dw pairs with the row side first; db, which reads only
-        # inputs, then joins as another partner of the row side.
+        # dw pairs with the row side first, with or without nested_reduction,
+        # as the forwarding pair keeps the score of other mix-order pairs; db,
+        # which reads only inputs, then joins as another partner of the row side.
         B, G, F = shape
         args = self.cat_inputs(B=B, F=F, sizes=(G // 2 - 4, 4, G // 2 - 4, 4))
         with inductor_config.patch({"triton.nested_reduction": nested}):
@@ -2853,6 +2875,24 @@ class MixOrderReductionRowGroupsTest(TestBase):
                 _row_groups_rms_norm_bwd_with_bias, args, 1, tol=self.dx_tol(3)
             )
         self.assertEqual(metrics.generated_kernel_count, 1)
+        self.assertEqual(len(self.kernel_outputs(kernel)), 1)
+
+    @parametrize("nested", (True, False))
+    def test_row_groups_forwarding_pair_scored_as_mix_order(self, nested):
+        # dw reads the tile; db sums dy over all B * G rows, a partner over one
+        # row group, so only one of them can pair with the row side. The
+        # forwarding pair keeps the score of other mix-order pairs, so
+        # nested_reduction does not decide which: dw pairs and p stays in
+        # registers.
+        def f(parts, x, rstd, w):
+            dx, dw, _ = _row_groups_rms_norm_bwd_of_cat(parts, x, rstd, w)
+            B, G, F = x.shape
+            return dx, dw, torch.cat(parts, 1).to(w.dtype).reshape(B * G, F).sum(0)
+
+        with inductor_config.patch({"triton.nested_reduction": nested}):
+            (kernel,) = self.check_row_groups(
+                f, self.cat_inputs(), 1, tol=self.dx_tol(3)
+            )
         self.assertEqual(len(self.kernel_outputs(kernel)), 1)
 
     def test_row_groups_bias_grad_join_asks_choices(self):
@@ -2876,18 +2916,20 @@ class MixOrderReductionRowGroupsTest(TestBase):
                 1,
                 tol=self.dx_tol(3),
             )
-        self.assertEqual(len(self.kernel_outputs(kernel)), 2)
+        # the one of dw and db that pairs second keeps its own kernel
+        self.assertEqual(metrics.generated_kernel_count, 2)
 
     @inductor_config.patch({"triton.mix_order_reduction_max_reads": 9})
     def test_row_groups_forwarded_tile_not_counted_as_read(self):
         # The pair of the row side and db reads 9 buffers; dw joins it reading
         # only the tile, which the kernel does not load.
-        (kernel,) = self.check_row_groups(
-            _row_groups_rms_norm_bwd_with_bias,
-            self.cat_inputs(),
-            1,
-            tol=self.dx_tol(3),
-        )
+        with V.set_choices_handler(_DependentPairsLast()):
+            (kernel,) = self.check_row_groups(
+                _row_groups_rms_norm_bwd_with_bias,
+                self.cat_inputs(),
+                1,
+                tol=self.dx_tol(3),
+            )
         self.assertEqual(len(self.kernel_outputs(kernel)), 1)
 
     @parametrize("side", ("row", "outer"))
