@@ -2867,9 +2867,9 @@ class MixOrderReductionRowGroupsTest(TestBase):
         ),
     )
     def test_row_groups_bias_grad_dw_pairs_first(self, shape, nested):
-        # dw pairs with the row side first, with or without nested_reduction,
-        # as the forwarding pair keeps the score of other mix-order pairs; db,
-        # which reads only inputs, then joins as another partner of the row side.
+        # Without nested_reduction, or when dw's split reduces as many elements
+        # as a row, dw pairs with the row side first; db, which reads only
+        # inputs, then joins as another partner of the row side.
         B, G, F = shape
         args = self.cat_inputs(B=B, F=F, sizes=(G // 2 - 4, 4, G // 2 - 4, 4))
         with inductor_config.patch({"triton.nested_reduction": nested}):
@@ -2920,10 +2920,15 @@ class MixOrderReductionRowGroupsTest(TestBase):
         ):
             torch.compile(f)(*self.cat_inputs())
 
-    def test_row_groups_bias_grad_join_asks_choices(self):
-        # dw joins the outer side next to db only if the choices hook lets the
-        # two share a kernel; if it does not, the pair stores the tile for dw.
-        class NoOuterReductionFusion(InductorChoices):
+    @parametrize("db_first", (False, True))
+    def test_row_groups_bias_grad_join_asks_choices(self, db_first):
+        # Whichever of dw and db pairs second joins the pair only if the choices
+        # hook lets dw and db share a kernel. Here it does not, so that one keeps
+        # its own kernel: db if dw pairs first, and the tile stays in registers;
+        # dw if db pairs first, and the pair stores the tile for dw.
+        base = _DependentPairsLast if db_first else InductorChoices
+
+        class NoOuterReductionFusion(base):
             def can_fuse(self, scheduler, node1, node2, shared_data_score):
                 if (
                     node1.is_reduction()
@@ -2941,8 +2946,8 @@ class MixOrderReductionRowGroupsTest(TestBase):
                 1,
                 tol=self.dx_tol(3),
             )
-        # the one of dw and db that pairs second keeps its own kernel
         self.assertEqual(metrics.generated_kernel_count, 2)
+        self.assertEqual(len(self.kernel_outputs(kernel)), 2 if db_first else 1)
 
     @inductor_config.patch({"triton.mix_order_reduction_max_reads": 9})
     def test_row_groups_forwarded_tile_not_counted_as_read(self):
