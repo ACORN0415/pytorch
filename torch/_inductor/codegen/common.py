@@ -2517,6 +2517,10 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         self.cse: CSE[CSEVariableType, Any] = CSE(self.newvar_prefix, self.suffix)
         self.must_keep_buffers: OrderedSet[str] = OrderedSet()
         self.store_buffer_names: OrderedSet[str] = OrderedSet()
+        # Mix-order tiles served by the store cache, and the index of their store
+        # (see SIMDScheduling._codegen_mix_order_reduction).
+        self.forwarded_buffers: OrderedSet[str] = OrderedSet()
+        self.forwarded_store_index: dict[str, sympy.Expr] = {}
         self.store_buffer_counts: dict[str, int] = {}
         self._load_mask: str | None = None
         self._load_other: None | int | float = None
@@ -2732,6 +2736,20 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.remove_kernel_local_buffers()
         super().__exit__(exc_type, exc_val, exc_tb)
+
+    def check_forwarded_load(self, name: str, index: sympy.Expr) -> None:
+        """
+        A load of a forwarded tile, which the store cache serves whatever the
+        index, must read the element stored in the same iteration.
+        """
+        stored = self.forwarded_store_index.get(name)
+        if stored is None or not self.same_element(stored, index):
+            raise AssertionError(
+                f"forwarded tile {name} loaded at {index}, stored at {stored}"
+            )
+
+    def same_element(self, a: sympy.Expr, b: sympy.Expr) -> bool:
+        return a == b
 
     def remove_kernel_local_buffers(self) -> None:
         """
@@ -3240,6 +3258,8 @@ class CSEProxy(DefaultHandler):
             return self.kernel.indirect_load(name, index)
         store_cache = self.kernel.cse.store_cache
         if name in store_cache:
+            if name in self.kernel.forwarded_buffers:
+                self.kernel.check_forwarded_load(name, index)
             return store_cache[name]
         out = self.kernel.load(name, index)
         # count load that is not in the store_cache, and also not in the
@@ -3260,6 +3280,8 @@ class CSEProxy(DefaultHandler):
         self, name: str, index: sympy.Expr, value: CSEVariable, mode: StoreMode = None
     ) -> None:
         self.kernel.store_buffer_names.add(name)
+        if name in self.kernel.forwarded_buffers:
+            self.kernel.forwarded_store_index[name] = index
         # Update store cache when mode is None or "tma"
         if mode != "atomic_add":
             self._update_store_cache(name, value)

@@ -781,6 +781,26 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
     def want_no_x_dim(self) -> bool:
         return False
 
+    def same_element(self, a: sympy.Expr, b: sympy.Expr) -> bool:
+        """
+        Whether indices a and b address the same element in every iteration:
+        equal once each range-tree entry is written over its root index, with
+        the roots' ranges, so that splits of one loop compare equal.
+        """
+        if a == b:
+            return True
+        entries = self.range_tree_nodes
+        ranges = {tree.symbol(): tree.numel for tree in self.range_trees}
+
+        def over_roots(index: sympy.Expr) -> sympy.Expr:
+            index = sympy_subs(
+                index,
+                {s: entries[s].expr for s in index.free_symbols if s in entries},
+            )
+            return V.graph.sizevars.simplify_with_ranges(index, ranges)
+
+        return sympy.expand(over_roots(a) - over_roots(b)) == 0
+
     def construct_range_trees(
         self,
         pid_cache: dict[str, str] | None,
@@ -3803,7 +3823,12 @@ class SIMDScheduling(BaseScheduling):
         return reductions, epilogues
 
     def _create_kernel_for_mix_order_reduction(
-        self, kernel_features, split_size, *, row_groups: int = 1
+        self,
+        kernel_features,
+        split_size,
+        *,
+        row_groups: int = 1,
+        forwarded: OrderedSet[str] | None = None,
     ) -> TritonKernel:
         numel, rnumel = kernel_features.numel, kernel_features.reduction_numel
         kernel = cast(
@@ -3821,6 +3846,7 @@ class SIMDScheduling(BaseScheduling):
             )[0],
         )
         kernel.rsplit_size = split_size
+        kernel.forwarded_buffers = forwarded or OrderedSet()
         if not kernel.persistent_reduction:
             raise AssertionError("expected kernel.persistent_reduction")
         if not kernel.mix_order_reduction:
@@ -3979,7 +4005,10 @@ class SIMDScheduling(BaseScheduling):
         V.graph.removed_buffers |= forwarded
         kernel_features = SIMDKernelFeatures(node_schedule, numel, rnumel)
         kernel = self._create_kernel_for_mix_order_reduction(
-            kernel_features, initial_split_size, row_groups=row_groups
+            kernel_features,
+            initial_split_size,
+            row_groups=row_groups,
+            forwarded=forwarded,
         )
 
         # The autotuning is skipped in deterministic mode
@@ -3996,7 +4025,10 @@ class SIMDScheduling(BaseScheduling):
 
             def _bench(candidate_split_size):
                 candidate_kernel = self._create_kernel_for_mix_order_reduction(
-                    kernel_features, candidate_split_size, row_groups=row_groups
+                    kernel_features,
+                    candidate_split_size,
+                    row_groups=row_groups,
+                    forwarded=forwarded,
                 )
                 candidate_kernel.mix_order_benchmark_rename = rename
                 _, src_code = self._generate_kernel_code_for_mix_order_reduction(

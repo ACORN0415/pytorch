@@ -2895,6 +2895,29 @@ class MixOrderReductionRowGroupsTest(TestBase):
             )
         self.assertEqual(len(self.kernel_outputs(kernel)), 1)
 
+    @parametrize("read", ("shifted", "transposed"))
+    def test_row_groups_forwarded_load_at_other_element_fails(self, read):
+        # If the scheduler wrongly accepted a tile read at other elements than
+        # the row side stores, the store cache would serve the stored element;
+        # codegen fails instead.
+        tile_fn = {
+            "shifted": lambda p, row: p.roll(1, 2),
+            "transposed": lambda p, row: p.view(-1, 144, 2, 64).transpose(-1, -2),
+        }[read]
+
+        def f(*args):
+            return _row_groups_rms_norm_bwd_of_cat(*args, tile_fn=tile_fn)[:2]
+
+        with (
+            mock.patch.object(
+                MixOrderReduction,
+                "loads_stored_elements",
+                classmethod(lambda cls, snode, stores: True),
+            ),
+            self.assertRaisesRegex(InductorError, r"forwarded tile buf\d+ loaded at"),
+        ):
+            torch.compile(f)(*self.cat_inputs())
+
     def test_row_groups_bias_grad_join_asks_choices(self):
         # dw joins the outer side next to db only if the choices hook lets the
         # two share a kernel; if it does not, the pair stores the tile for dw.
