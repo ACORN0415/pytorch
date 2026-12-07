@@ -2738,6 +2738,10 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
 
     def check_forwarded_load(self, name: str, index: sympy.Expr) -> None:
         """A forwarded tile must be loaded where stored: the cache ignores the index."""
+        if name not in self.cse.store_cache:
+            raise AssertionError(
+                f"forwarded tile {name} loaded before its store in this kernel"
+            )
         stored = self.forwarded_store_index.get(name)
         if stored is None or not self.same_element(stored, index):
             raise AssertionError(
@@ -3250,12 +3254,12 @@ class CSEProxy(DefaultHandler):
             # A load from an invalidated store requires us to
             # keep the actual buffer around
             V.kernel.must_keep_buffers.add(name)
+        if name in self.kernel.forwarded_buffers:
+            self.kernel.check_forwarded_load(name, index)
         if free_symbol_is_type(index, SymT.TMP):
             return self.kernel.indirect_load(name, index)
         store_cache = self.kernel.cse.store_cache
         if name in store_cache:
-            if name in self.kernel.forwarded_buffers:
-                self.kernel.check_forwarded_load(name, index)
             return store_cache[name]
         out = self.kernel.load(name, index)
         # count load that is not in the store_cache, and also not in the

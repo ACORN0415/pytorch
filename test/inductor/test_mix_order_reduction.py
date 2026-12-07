@@ -2752,7 +2752,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         ):
             torch.compile(f)(*self.cat_inputs())
         (tile,) = skipped
-        self.assertRegex(str(caught.exception), rf"AssertionError: {tile}\b")
+        self.assertRegex(str(caught.exception), rf"forwarded tile {tile} loaded before")
 
     @parametrize(
         "reason",
@@ -2784,7 +2784,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
                 mock.patch.object(
                     MixOrderReduction, "loads_stored_elements", return_value=True
                 ),
-                self.assertRaisesRegex(InductorError, r"forwarded tile buf\d+ loaded"),
+                self.assertRaisesRegex(InductorError, r"tile buf\d+ loaded at "),
             ):
                 torch.compile(f)(*self.cat_inputs())
 
