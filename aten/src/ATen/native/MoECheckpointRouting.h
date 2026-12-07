@@ -114,4 +114,25 @@ inline void check_combine(
       "expert_output and probs must be on the device of expert_ids");
 }
 
+inline void check_combine_grad(
+    const Tensor& grad_output,
+    const Tensor& expert_output,
+    const Tensor& expert_ids) {
+  TORCH_CHECK(
+      grad_output.dim() == 2 && grad_output.size(0) == expert_ids.size(0) &&
+          grad_output.size(1) == expert_output.size(1),
+      "grad_output must have shape (",
+      expert_ids.size(0),
+      ", ",
+      expert_output.size(1),
+      "), got ",
+      grad_output.sizes());
+  TORCH_CHECK(
+      grad_output.scalar_type() == expert_output.scalar_type(),
+      "grad_output must have the dtype of expert_output");
+  TORCH_CHECK(
+      grad_output.device() == expert_ids.device(),
+      "grad_output must be on the device of expert_ids");
+}
+
 } // namespace at::native::moe_routing

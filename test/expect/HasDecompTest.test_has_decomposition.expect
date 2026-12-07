@@ -455,6 +455,7 @@ aten::_mkldnn_transpose
 aten::_mkldnn_transpose.out
 aten::_mkldnn_transpose_
 aten::_moe_checkpoint_combine
+aten::_moe_checkpoint_combine_backward
 aten::_moe_checkpoint_permute
 aten::_moe_checkpoint_route
 aten::_mps_convolution

@@ -7241,6 +7241,12 @@
     CPU: _moe_checkpoint_combine_cpu
     CUDA: _moe_checkpoint_combine_cuda
 
+- func: _moe_checkpoint_combine_backward(Tensor grad_output, Tensor expert_output, Tensor expert_ids, Tensor probs, Tensor offsets, Tensor checkpoints, int window_tokens, bool[2] output_mask) -> (Tensor, Tensor)
+  variants: function
+  dispatch:
+    CPU: _moe_checkpoint_combine_backward_cpu
+    CUDA: _moe_checkpoint_combine_backward_cuda
+
 # NOTE [ Sparse: autograd and API ]
 #
 #
