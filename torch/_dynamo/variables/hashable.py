@@ -688,6 +688,8 @@ class HashableTracker:
                     )
                 items = tup.cached_key_items
                 if items is None:
+                    if tup.cached_hash is not None:
+                        tup.check_hash_cache()
                     if _pure_tuples is None:
                         _pure_tuples = {}
                     items = [
