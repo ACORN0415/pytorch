@@ -8,7 +8,7 @@ import torch._dynamo.test_case
 import torch.nn as nn
 from torch._dynamo.source import (
     AttrSource,
-    DictKeysSource,
+    DictViewSource,
     GlobalSource,
     is_from_local_source,
     LocalSource,
@@ -207,7 +207,7 @@ class SourceTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(raw.get_value(scope, {}, {}), (Child, object))
 
     def test_dict_keys_snapshot_cannot_create_guards(self):
-        source = DictKeysSource(LocalSource("mapping"))
+        source = DictViewSource(LocalSource("mapping"), "keys")
         with self.assertRaisesRegex(NotImplementedError, "codegen-only"):
             source.make_guard(lambda _: None)
 

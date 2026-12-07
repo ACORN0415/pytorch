@@ -277,6 +277,8 @@ _SHAPE_BEARING_GUARD_TYPES = frozenset(
         "SEQUENCE_LENGTH",
         "SET_CONTAINS",
         "SET_COPY_ORDER",
+        "SET_LAYOUT",
+        "SET_LITERAL_ORDER",
         "SET_NOT_CONTAINS",
         "SLOT_PRESENCE",
         "TENSOR_MATCH",
