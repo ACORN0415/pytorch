@@ -2,6 +2,7 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/Dispatch.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/DeviceUtils.cuh>
 #include <ATen/cuda/cub.cuh>
 #include <ATen/native/MoECheckpointRouting.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -12,6 +13,7 @@
 #include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
 #else
+#include <ATen/ops/_moe_checkpoint_combine_backward_native.h>
 #include <ATen/ops/_moe_checkpoint_combine_native.h>
 #include <ATen/ops/_moe_checkpoint_permute_native.h>
 #include <ATen/ops/_moe_checkpoint_route_native.h>
@@ -298,6 +300,84 @@ __global__ void combine_kernel(
   }
 }
 
+// d expert_output[row(t, i)] = probs[t, i] * grad_output[t]. Rows are a
+// permutation of the routes, so every output row is written exactly once.
+template <typename scalar_t, typename index_t>
+__global__ void combine_backward_input_kernel(
+    const scalar_t* __restrict__ grad,
+    const index_t* __restrict__ ids,
+    const uint16_t* __restrict__ checkpoints,
+    const int32_t* __restrict__ ends,
+    const float* __restrict__ probs,
+    scalar_t* __restrict__ grad_source,
+    int64_t tokens,
+    int32_t experts,
+    int32_t top_k,
+    int64_t window_routes,
+    int64_t hidden) {
+  __shared__ int32_t base[moe_routing::kMaxExperts];
+  __shared__ int32_t warp_base[kCombineThreads / C10_WARP_SIZE * moe_routing::kMaxExperts];
+  __shared__ int32_t rows[kCombineTileTokens * moe_routing::kMaxTopK];
+  const int64_t first_token = blockIdx.x * static_cast<int64_t>(kCombineTileTokens);
+  tile_rows(
+      ids, checkpoints, ends, tokens * top_k, experts, window_routes, first_token * top_k,
+      kCombineTileTokens * top_k, base, warp_base, rows);
+  const auto tile_tokens = std::min<int64_t>(kCombineTileTokens, tokens - first_token);
+  for (int t = 0; t < tile_tokens; ++t) {
+    const auto token = first_token + t;
+    for (int64_t c = blockIdx.y * static_cast<int64_t>(blockDim.x) + threadIdx.x; c < hidden;
+         c += static_cast<int64_t>(gridDim.y) * blockDim.x) {
+      const float g = static_cast<float>(grad[token * hidden + c]);
+      for (int i = 0; i < top_k; ++i) {
+        const auto row = static_cast<int64_t>(rows[t * top_k + i]);
+        grad_source[row * hidden + c] = static_cast<scalar_t>(probs[token * top_k + i] * g);
+      }
+    }
+  }
+}
+
+// d probs[t, i] = dot(grad_output[t], expert_output[row(t, i)]); one warp per
+// route, FP32 accumulation.
+template <typename scalar_t, typename index_t>
+__global__ void combine_backward_probs_kernel(
+    const scalar_t* __restrict__ grad,
+    const scalar_t* __restrict__ source,
+    const index_t* __restrict__ ids,
+    const uint16_t* __restrict__ checkpoints,
+    const int32_t* __restrict__ ends,
+    float* __restrict__ grad_probs,
+    int64_t source_stride,
+    int64_t tokens,
+    int32_t experts,
+    int32_t top_k,
+    int64_t window_routes,
+    int64_t hidden) {
+  __shared__ int32_t base[moe_routing::kMaxExperts];
+  __shared__ int32_t warp_base[kThreads / C10_WARP_SIZE * moe_routing::kMaxExperts];
+  __shared__ int32_t rows[kCombineTileTokens * moe_routing::kMaxTopK];
+  const int64_t first_token = blockIdx.x * static_cast<int64_t>(kCombineTileTokens);
+  tile_rows(
+      ids, checkpoints, ends, tokens * top_k, experts, window_routes, first_token * top_k,
+      kCombineTileTokens * top_k, base, warp_base, rows);
+  const auto tile_routes = std::min<int64_t>(kCombineTileTokens, tokens - first_token) * top_k;
+  const int warps = blockDim.x / C10_WARP_SIZE;
+  const int lane = threadIdx.x % C10_WARP_SIZE;
+  for (int j = threadIdx.x / C10_WARP_SIZE; j < tile_routes; j += warps) {
+    const auto token = first_token + j / top_k;
+    const auto row = static_cast<int64_t>(rows[j]);
+    float acc = 0.0f;
+    for (int64_t c = lane; c < hidden; c += C10_WARP_SIZE) {
+      acc = fmaf(static_cast<float>(grad[token * hidden + c]), static_cast<float>(source[row * source_stride + c]), acc);
+    }
+    for (int offset = C10_WARP_SIZE / 2; offset > 0; offset /= 2) {
+      acc += WARP_SHFL_DOWN(acc, offset);
+    }
+    if (lane == 0) {
+      grad_probs[first_token * top_k + j] = acc;
+    }
+  }
+}
+
 } // namespace
 
 std::tuple<Tensor, Tensor> _moe_checkpoint_route_cuda(
@@ -421,6 +501,88 @@ Tensor _moe_checkpoint_combine_cuda(
     });
   });
   return output;
+}
+
+std::tuple<Tensor, Tensor> _moe_checkpoint_combine_backward_cuda(
+    const Tensor& grad_output,
+    const Tensor& expert_output,
+    const Tensor& expert_ids,
+    const Tensor& probs,
+    const Tensor& offsets,
+    const Tensor& checkpoints,
+    int64_t window_tokens,
+    std::array<bool, 2> output_mask) {
+  moe_routing::check_route(expert_ids, offsets, checkpoints, window_tokens);
+  moe_routing::check_combine(expert_output, expert_ids, probs);
+  moe_routing::check_combine_grad(grad_output, expert_output, expert_ids);
+  const c10::cuda::CUDAGuard guard(expert_ids.device());
+  const auto ids = expert_ids.contiguous();
+  const auto grad = grad_output.contiguous();
+  const auto tokens = ids.size(0);
+  const auto top_k = ids.size(1);
+  const auto hidden = expert_output.size(1);
+  const auto token_tiles = (tokens + kCombineTileTokens - 1) / kCombineTileTokens;
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  Tensor grad_expert_output;
+  Tensor grad_probs;
+  if (output_mask[0]) {
+    grad_expert_output = at::empty({expert_output.size(0), hidden}, expert_output.options());
+  }
+  if (output_mask[1]) {
+    grad_probs = at::empty(probs.sizes(), probs.options().dtype(kFloat));
+  }
+  if (hidden == 0) {
+    if (output_mask[1]) {
+      grad_probs.zero_();
+      grad_probs = grad_probs.to(probs.scalar_type());
+    }
+    return {grad_expert_output, grad_probs};
+  }
+  const auto weights = probs.to(kFloat).contiguous();
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      kHalf, kBFloat16, expert_output.scalar_type(), "_moe_checkpoint_combine_backward_cuda", [&] {
+        AT_DISPATCH_INDEX_TYPES(ids.scalar_type(), "_moe_checkpoint_combine_backward_cuda", [&] {
+          if (output_mask[0]) {
+            const int64_t target_blocks = 4 * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+            const auto column_blocks = std::clamp<int64_t>(
+                (target_blocks + token_tiles - 1) / token_tiles, 1, (hidden + kCombineThreads - 1) / kCombineThreads);
+            const dim3 grid(static_cast<unsigned>(token_tiles), static_cast<unsigned>(column_blocks));
+            combine_backward_input_kernel<scalar_t, index_t><<<grid, kCombineThreads, 0, stream>>>(
+                grad.const_data_ptr<scalar_t>(),
+                ids.const_data_ptr<index_t>(),
+                checkpoints.const_data_ptr<uint16_t>(),
+                offsets.const_data_ptr<int32_t>(),
+                weights.const_data_ptr<float>(),
+                grad_expert_output.mutable_data_ptr<scalar_t>(),
+                tokens,
+                static_cast<int32_t>(offsets.numel()),
+                static_cast<int32_t>(top_k),
+                window_tokens * top_k,
+                hidden);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+          }
+          if (output_mask[1]) {
+            combine_backward_probs_kernel<scalar_t, index_t><<<static_cast<unsigned>(token_tiles), kThreads, 0, stream>>>(
+                grad.const_data_ptr<scalar_t>(),
+                expert_output.const_data_ptr<scalar_t>(),
+                ids.const_data_ptr<index_t>(),
+                checkpoints.const_data_ptr<uint16_t>(),
+                offsets.const_data_ptr<int32_t>(),
+                grad_probs.mutable_data_ptr<float>(),
+                expert_output.stride(0),
+                tokens,
+                static_cast<int32_t>(offsets.numel()),
+                static_cast<int32_t>(top_k),
+                window_tokens * top_k,
+                hidden);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+          }
+        });
+      });
+  if (output_mask[1]) {
+    grad_probs = grad_probs.to(probs.scalar_type());
+  }
+  return {grad_expert_output, grad_probs};
 }
 
 } // namespace at::native

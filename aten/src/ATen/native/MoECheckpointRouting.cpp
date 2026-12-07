@@ -8,6 +8,7 @@
 #include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
 #else
+#include <ATen/ops/_moe_checkpoint_combine_backward_native.h>
 #include <ATen/ops/_moe_checkpoint_combine_native.h>
 #include <ATen/ops/_moe_checkpoint_permute_native.h>
 #include <ATen/ops/_moe_checkpoint_route_native.h>
@@ -15,6 +16,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 
@@ -154,6 +156,64 @@ Tensor _moe_checkpoint_combine_cpu(
         }
       });
   return output;
+}
+
+std::tuple<Tensor, Tensor> _moe_checkpoint_combine_backward_cpu(
+    const Tensor& grad_output,
+    const Tensor& expert_output,
+    const Tensor& expert_ids,
+    const Tensor& probs,
+    const Tensor& offsets,
+    const Tensor& checkpoints,
+    int64_t window_tokens,
+    std::array<bool, 2> output_mask) {
+  moe_routing::check_route(expert_ids, offsets, checkpoints, window_tokens);
+  moe_routing::check_combine(expert_output, expert_ids, probs);
+  moe_routing::check_combine_grad(grad_output, expert_output, expert_ids);
+  const auto rows = stable_rows(expert_ids, offsets.numel());
+  const auto tokens = expert_ids.size(0);
+  const auto top_k = expert_ids.size(1);
+  const auto hidden = expert_output.size(1);
+  const auto grad = grad_output.contiguous();
+  const auto weights = probs.to(kFloat).contiguous();
+  const auto* weight = weights.const_data_ptr<float>();
+  Tensor grad_expert_output;
+  Tensor grad_probs;
+  if (output_mask[0]) {
+    grad_expert_output = at::empty({expert_output.size(0), hidden}, expert_output.options());
+  }
+  if (output_mask[1]) {
+    grad_probs = at::empty(probs.sizes(), probs.options().dtype(kFloat));
+  }
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      kHalf, kBFloat16, expert_output.scalar_type(), "_moe_checkpoint_combine_backward_cpu", [&] {
+        const auto* g = grad.const_data_ptr<scalar_t>();
+        const auto* source = expert_output.const_data_ptr<scalar_t>();
+        const auto stride = expert_output.stride(0);
+        for (const auto t : c10::irange(tokens)) {
+          for (const auto i : c10::irange(top_k)) {
+            const auto route = t * top_k + i;
+            const auto row = rows[route];
+            if (output_mask[0]) {
+              auto* out = grad_expert_output.mutable_data_ptr<scalar_t>() + row * hidden;
+              for (const auto c : c10::irange(hidden)) {
+                out[c] = static_cast<scalar_t>(weight[route] * static_cast<float>(g[t * hidden + c]));
+              }
+            }
+            if (output_mask[1]) {
+              float acc = 0.0f;
+              for (const auto c : c10::irange(hidden)) {
+                acc = std::fma(static_cast<float>(g[t * hidden + c]), static_cast<float>(source[row * stride + c]), acc);
+              }
+              grad_probs.mutable_data_ptr<float>()[route] = acc;
+            }
+          }
+        }
+      });
+  if (output_mask[1]) {
+    grad_probs = grad_probs.to(probs.scalar_type());
+  }
+  return {grad_expert_output, grad_probs};
 }
 
 } // namespace at::native

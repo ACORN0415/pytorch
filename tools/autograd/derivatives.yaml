@@ -1245,6 +1245,12 @@
   self: _grouped_mm_mat1_backward(grad, mat2, self.sym_sizes(), self.sym_strides(), self.layout(), offs, 1)
   mat2: _grouped_mm_mat2_backward(grad, self, mat2.sym_sizes(), mat2.sym_strides(), mat2.layout(), offs, 1)
 
+- name: _moe_checkpoint_combine(Tensor expert_output, Tensor expert_ids, Tensor probs, Tensor offsets, Tensor checkpoints, int window_tokens) -> Tensor
+  expert_output, probs: "grad.defined() ? _moe_checkpoint_combine_backward(grad, expert_output, expert_ids, probs, offsets, checkpoints, window_tokens, grad_input_mask) : std::tuple<Tensor, Tensor>()"
+  expert_ids: non_differentiable
+  offsets: non_differentiable
+  checkpoints: non_differentiable
+
 - name: mode(Tensor self, int dim=-1, bool keepdim=False) -> (Tensor values, Tensor indices)
   self: value_selecting_reduction_backward_symint(grad, dim, indices, self.sym_sizes(), keepdim)
   values: gather_with_keepdimed_indices(self_t, dim, indices, keepdim)

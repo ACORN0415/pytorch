@@ -9332,6 +9332,23 @@ def meta_moe_checkpoint_combine(
     return expert_output.new_empty((expert_ids.shape[0], expert_output.shape[1]))
 
 
+@register_meta(aten._moe_checkpoint_combine_backward)
+def meta_moe_checkpoint_combine_backward(
+    grad_output: Tensor,
+    expert_output: Tensor,
+    expert_ids: Tensor,
+    probs: Tensor,
+    offsets: Tensor,
+    checkpoints: Tensor,
+    window_tokens: int,
+    output_mask: list[bool],
+) -> tuple[Tensor | None, Tensor | None]:
+    return (
+        expert_output.new_empty(expert_output.shape) if output_mask[0] else None,
+        probs.new_empty(probs.shape) if output_mask[1] else None,
+    )
+
+
 @register_meta([aten._scaled_grouped_mm])
 def meta_scaled_grouped_mm(
     mat_a: torch.Tensor,

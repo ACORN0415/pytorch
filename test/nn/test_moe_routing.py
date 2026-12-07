@@ -116,6 +116,39 @@ class TestMoECheckpointRouting(TestCase):
                 self.assertEqual(out.dtype, dtype)
                 self.assertEqual(out, _reference_combine(expert_output, ids, probs))
 
+    @dtypes(torch.float32, torch.bfloat16)
+    def test_combine_backward(self, device, dtype):
+        for (tokens, experts, top_k), window_tokens in itertools.product(
+            _SHAPES, (32, 512)
+        ):
+            with self.subTest(
+                tokens=tokens, experts=experts, top_k=top_k, window=window_tokens
+            ):
+                ids = _router_ids(tokens, experts, top_k, device=device, seed=tokens)
+                route = checkpoint_route(ids, experts, window_tokens=window_tokens)
+                source = torch.randn(ids.numel(), 72, device=device, dtype=dtype)
+                probs = torch.rand(tokens, top_k, device=device).softmax(-1).to(dtype)
+                grad = torch.randn(tokens, 72, device=device, dtype=dtype)
+                leaves = [
+                    source.clone().requires_grad_(),
+                    probs.clone().requires_grad_(),
+                ]
+                checkpoint_combine(leaves[0], ids, leaves[1], route).backward(grad)
+                ref = [source.clone().requires_grad_(), probs.clone().requires_grad_()]
+                _reference_combine(ref[0], ids, ref[1]).backward(grad)
+                self.assertEqual(leaves[0].grad, ref[0].grad)
+                self.assertEqual(leaves[1].grad, ref[1].grad)
+
+    def test_combine_backward_one_input(self, device):
+        ids = _router_ids(100, 8, 2, device=device)
+        route = checkpoint_route(ids, 8, window_tokens=32)
+        source = torch.randn(ids.numel(), 16, device=device, requires_grad=True)
+        probs = torch.rand(100, 2, device=device)
+        checkpoint_combine(source, ids, probs, route).sum().backward()
+        ref = source.detach().clone().requires_grad_()
+        _reference_combine(ref, ids, probs).sum().backward()
+        self.assertEqual(source.grad, ref.grad)
+
     def test_combine_strided_rows(self, device):
         ids = _router_ids(300, 16, 2, device=device)
         route = checkpoint_route(ids, 16, window_tokens=64)
@@ -169,6 +202,30 @@ class TestMoECheckpointRouting(TestCase):
         torch.library.opcheck(
             torch.ops.aten._moe_checkpoint_combine.default,
             (expert_output, ids, probs, route.offsets, route.checkpoints, 64),
+        )
+        torch.library.opcheck(
+            torch.ops.aten._moe_checkpoint_combine.default,
+            (
+                expert_output.requires_grad_(),
+                ids,
+                probs.requires_grad_(),
+                route.offsets,
+                route.checkpoints,
+                64,
+            ),
+        )
+        torch.library.opcheck(
+            torch.ops.aten._moe_checkpoint_combine_backward.default,
+            (
+                torch.randn(300, 32, device=device),
+                expert_output.detach(),
+                ids,
+                probs.detach(),
+                route.offsets,
+                route.checkpoints,
+                64,
+                [True, True],
+            ),
         )
 
 
@@ -256,6 +313,47 @@ class TestMoECheckpointRoutingCUDA(TestCase):
             y = F.silu(x[token] @ w1[e].T) @ w2[e].T
             expected.index_add_(0, token, y.float() * probs[token, slot, None])
         self.assertEqual(out.float(), expected, atol=2e-2, rtol=2e-2)
+
+    def test_moe_layer_backward_with_grouped_mm(self):
+        device = "cuda"
+        tokens, experts, top_k, hidden, inner = 333, 8, 2, 64, 128
+        dtype = torch.bfloat16
+        g = torch.Generator(device=device).manual_seed(0)
+        x = torch.randn(tokens, hidden, device=device, dtype=dtype, generator=g)
+        w1 = (
+            torch.randn(experts, inner, hidden, device=device, dtype=dtype, generator=g)
+            / hidden**0.5
+        )
+        w2 = (
+            torch.randn(experts, hidden, inner, device=device, dtype=dtype, generator=g)
+            / inner**0.5
+        )
+        logits = torch.randn(tokens, experts, device=device, generator=g)
+        grad = torch.randn(tokens, hidden, device=device, dtype=dtype, generator=g)
+
+        def layer(x, w1, w2, logits, fused):
+            probs, ids = logits.softmax(-1).topk(top_k, dim=-1)
+            ids = ids.to(torch.int32)
+            if not fused:
+                out = torch.zeros(tokens, hidden, device=device, dtype=torch.float32)
+                for e in range(experts):
+                    token, slot = (ids == e).nonzero(as_tuple=True)
+                    y = F.silu(x[token] @ w1[e].T) @ w2[e].T
+                    out = out.index_add(0, token, y.float() * probs[token, slot, None])
+                return out.to(dtype)
+            route = checkpoint_route(ids, experts, window_tokens=128)
+            rows = checkpoint_permute(ids, route)
+            h = F.grouped_mm(x[rows], w1.transpose(-2, -1), offs=route.offsets)
+            h = F.grouped_mm(F.silu(h), w2.transpose(-2, -1), offs=route.offsets)
+            return checkpoint_combine(h, ids, probs.to(dtype), route)
+
+        grads = []
+        for fused in (True, False):
+            leaves = [t.clone().requires_grad_() for t in (x, w1, w2, logits)]
+            layer(*leaves, fused).backward(grad)
+            grads.append([t.grad.float() for t in leaves])
+        for got, want in zip(*grads):
+            self.assertEqual(got, want, atol=5e-2, rtol=5e-2)
 
 
 instantiate_device_type_tests(TestMoECheckpointRouting, globals())
