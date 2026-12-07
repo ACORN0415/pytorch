@@ -5132,17 +5132,15 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         return mix_order_reduction_xblock(self.rsplit_size, rblock)
 
     def _mix_order_hoist_max_xblock(self) -> int:
-        """The largest XBLOCK whose loop tile, XBLOCK x R0_BLOCK, has at most
-        ``MixOrderReduction.HOIST_MAX_TILE`` elements."""
+        """The largest XBLOCK with XBLOCK * R0_BLOCK <= HOIST_MAX_TILE."""
         rblock = self._get_persistent_reduction_block(self.numels["r0_"])
         return MixOrderReduction.HOIST_MAX_TILE // rblock
 
     def _mix_order_hoists_row_invariants(self) -> bool:
         """Whether this kernel computes and loads row-invariant values once, before
-        its row loop: only row-group kernels (without row groups it slowed some
-        LayerNorm backward shapes) whose XBLOCK is at most
-        ``_mix_order_hoist_max_xblock()``. Other configs keep to that bound too,
-        see ``mix_order_max_xblock`` in ``inductor_meta_per_kernel``."""
+        its row loop: only row-group kernels (it slowed some LayerNorm backward
+        shapes without row groups) within the tile bound, which autotuning keeps
+        to (``mix_order_max_xblock``)."""
         if (
             self.mix_order_row_groups == 1
             or not config.triton.mix_order_reduction_hoist_row_invariants
@@ -5153,12 +5151,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     def _is_mix_order_row_invariant(self, entry: IterationRangesEntry) -> bool:
         """Whether a mix-order x variable is the same on every lane and every row.
 
-        With G row groups, a program's lanes are G rows apart and each row-loop
-        iteration advances ``xindex`` by a multiple of G, so
-        ``ModularIndexing(xindex, d, l)`` with ``d * l`` dividing G keeps the
-        value it has at the program's first row, ``(xoffset // d) % l`` (in
-        ``[0, l)``), on all of the program's rows, including lanes past the
-        last row.
+        A program's lanes are G rows apart and each row-loop step advances
+        ``xindex`` by a multiple of G, so ``ModularIndexing(xindex, d, l)`` with
+        ``d * l`` dividing G keeps its first-row value, ``(xoffset // d) % l``,
+        on all the program's rows, including lanes past the last row.
         """
         expr = entry.expr
         return (
@@ -5177,21 +5173,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     ) -> IndexingOptions | None:
         """Return the indexing that loads name once before the row loop, or None.
 
-        A row-group loop advances only the row index, so a direct load whose x
-        variables are all row-invariant (e.g. the group's weight row) reads the same
-        values in every iteration, and Triton's LICM moves no load out of a loop
-        that stores. Loads of a buffer the kernel stores are served from the store
-        cache. The hoisted load drops the row mask, which reductions, stores and
-        partials keep.
+        A direct load whose x variables are all row-invariant (e.g. the group's
+        weight row) reads the same values on every row-loop step, and Triton's LICM
+        moves no load out of a loop that stores. Loads of a buffer the kernel
+        stores hit the store cache. The hoisted load drops the row mask, which
+        reductions, stores and partials keep.
         """
         if (
             not self._mix_order_hoists_row_invariants()
             or indexing.has_indirect()
             or indexing.has_tmpmask()
-            # Unreachable today: the scheduler fuses a mutation, or reuses a
-            # buffer in place, only with reads at the written index, and every
-            # store in the row loop depends on the row. Kept so that a value the
-            # loop overwrites is never loaded once before it.
+            # Unreachable today (fused mutations and in-place reuse read only at
+            # the written index, which depends on the row), but a value the loop
+            # overwrites must never be loaded once before it.
             or name in self.mutations
             or name in self.args.inplace_buffers
         ):
@@ -5212,10 +5206,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             # already in the loop's shape, or a run load, which stays compact (a
             # shared one is expanded to [1, R0_BLOCK] before the loop)
             return dataclasses.replace(indexing, mask_vars=mask_vars)
-        # Load other values of the reduction index alone with a tile-shaped
-        # pointer: a [1, R0_BLOCK] load held across the loop measured slower,
-        # with a layout conversion where the loop combines it with
-        # [XBLOCK, R0_BLOCK] tiles.
+        # Values of the reduction index alone get a tile-shaped pointer: a
+        # [1, R0_BLOCK] load held across the loop was slower, as the loop converts
+        # its layout to combine it with [XBLOCK, R0_BLOCK] tiles.
         shape = self.dense_size_list()
         shape_str = f"[{', '.join(map(str, shape))}]"
         return dataclasses.replace(
@@ -8504,10 +8497,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     self._mix_order_hoisted_loads
                     and max_xblock < TRITON_MAX_MIX_ORDER_XBLOCK
                 ):
-                    # coordinate descent and autotune lookup tables keep to it;
-                    # the generated configs do anyway (their default XBLOCK is
-                    # the one checked, and XBLOCK 8 and 16 are only for rows of
-                    # at most 256 elements)
+                    # for coordinate descent and autotune lookup tables; the
+                    # generated configs keep to it anyway (default XBLOCK is the
+                    # one checked; XBLOCK 8 and 16 only for rows of <= 256)
                     out["mix_order_max_xblock"] = max_xblock
         if (
             config.triton.sm100_outer_reduction_r0_block_8

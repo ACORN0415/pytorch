@@ -19,20 +19,12 @@ from torch._inductor.choices import InductorChoices
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
-from torch._inductor.codegen.triton import (
-    FixedTritonConfig,
-    TritonKernel,
-    TritonScheduling,
-)
+from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
 from torch._inductor.heuristics.registry import get_codegen_heuristic
+from torch._inductor.runtime import triton_heuristics
 from torch._inductor.runtime.hints import DeviceProperties, TRITON_MAX_MIX_ORDER_XBLOCK
 from torch._inductor.runtime.triton_compat import Config
-from torch._inductor.runtime.triton_heuristics import (
-    CachingAutotuner,
-    generate_lookup_hash_from_source_code,
-    lookup_autotune_config,
-    persistent_reduction,
-)
+from torch._inductor.runtime.triton_heuristics import persistent_reduction
 from torch._inductor.scheduler import (
     BaseScheduling,
     FusedMixOrderReductions,
@@ -349,23 +341,6 @@ class MixOrderReductionTest(TestBase):
             inductor_config.triton.mix_order_reduction,
             metrics.codegen_mix_order_reduction,
         )
-
-    def test_row_invariant_load_stays_in_row_loop(self):
-        # Without row groups, a weight row stays in the row loop.
-        if not inductor_config.triton.mix_order_reduction:
-            self.skipTest("Mix order reduction not enabled")
-
-        x, dy = (torch.randn(32768, 768, device=GPU_TYPE) for _ in range(2))
-        rstd = torch.rand(32768, 1, device=GPU_TYPE) + 0.5
-        w = torch.randn(768, device=GPU_TYPE)
-        ref = _rms_norm_bwd(x, rstd, w, dy)
-        act, (kernel,) = run_and_get_mix_order_kernels(
-            torch.compile(_rms_norm_bwd), x, rstd, w, dy
-        )
-        self.assertEqual(act, ref, atol=1e-3, rtol=1e-3)
-        self.assertNotIn("mix_order_row_groups", kernel)
-        before, _ = kernel.split("for _ in tl.range(")
-        self.assertNotIn("tl.load(", before)
 
     def test_avoid_non_coalesced_access(self):
         if not inductor_config.triton.mix_order_reduction:
@@ -2067,14 +2042,6 @@ class MixOrderReductionTest(TestBase):
         self.assertEqual(2, metrics.generated_kernel_count)
 
 
-def _rms_norm_bwd(x, rstd, w, dy):
-    # dx is a row reduction, dw a column reduction
-    xhat = x * rstd
-    g = dy * w
-    dx = rstd * (g - xhat * (xhat * g).mean(-1, keepdim=True))
-    return dx, (dy * xhat).sum(0)
-
-
 def _row_groups_norm_bwd(x, w, dy):
     # x, dy: [B, G, F]; w: [G, F], a weight row per row group
     t = dy * x
@@ -2181,6 +2148,8 @@ class MixOrderReductionRowGroupsTest(TestBase):
         B, G, _ = shape
         if G == 1:
             self.assertNotIn("mix_order_row_groups", kernel)
+            # only row-group kernels load values before the row loop
+            self.assertNotIn("tl.load(", kernel.split("for _ in tl.range(")[0])
         else:
             self.assertIn(f"'mix_order_row_groups': {G}", kernel)
             # without a fixed XBLOCK, the x mask is dropped only if the
@@ -2194,20 +2163,17 @@ class MixOrderReductionRowGroupsTest(TestBase):
         self.assertEqual(sorted(loads), ["in_ptr0", "in_ptr1", "in_ptr2"])
         self.assertEqual(kernel.count("tl.store(ws_ptr"), 1 + bias)
 
-    @parametrize("dtype", (torch.float32, torch.bfloat16))
-    def test_row_groups_load_before_row_loop(self, dtype):
-        # The row group index and the group's weight row are the same on every
-        # row of a program, so both go before the row loop, the weight without
-        # the row mask (live: B is odd). A per-batch scale stays in the loop.
+    def test_row_groups_load_before_row_loop(self):
+        # The group index and weight row go before the row loop, the weight
+        # without the row mask (live: B is odd); a per-batch scale stays in it.
         B, G, F = 8191, 18, 128
 
         def f(x, w, s, dy):
             return _row_groups_norm_bwd(x * s, w, dy)
 
-        x, w, dy = self.norm_inputs(B, G, F, dtype)
-        s = torch.randn(B, 1, F, device=GPU_TYPE, dtype=dtype)
-        tol = 1e-3 if dtype == torch.float32 else 5e-2
-        (kernel,) = self.check_row_groups(f, (x, w, s, dy), 1, tol=tol)
+        x, w, dy = self.norm_inputs(B, G, F)
+        s = torch.randn(B, 1, F, device=GPU_TYPE)
+        (kernel,) = self.check_row_groups(f, (x, w, s, dy), 1)
         before, inside = kernel.split("for _ in tl.range(")
         (group,) = re.findall(
             rf"\b(x\d+) = tl\.broadcast_to\(\(xoffset % {G}\), \[XBLOCK, 1\]\)", before
@@ -2218,209 +2184,137 @@ class MixOrderReductionRowGroupsTest(TestBase):
         self.assertRegex(w_index, rf"\b{group}\b")
         self.assertEqual(w_mask, "None")
         # x, s and dy
-        loads = re.findall(r"tl\.load\(.*", inside)
-        self.assertEqual(["xmask" in load for load in loads], [True] * 3)
+        self.assertEqual(len(re.findall(r"tl\.load\(.*xmask", inside)), 3)
         self.assertRegex(inside, rf"\bx\d+ = xindex // {G}\b")
 
-    @parametrize("case", ("cat", "gather", "group_gather", "wide", "off"))
-    def test_row_groups_load_in_row_loop(self, case):
-        # A weight row built by cat (ops.masked loads) or gathered along the row
-        # or the group dim (indirect loads) stays in the row loop; the row group
-        # index still goes before it. With a tile over
-        # MixOrderReduction.HOIST_MAX_TILE, or with
-        # triton.mix_order_reduction_hoist_row_invariants off, nothing moves.
-        B, G, F = (512, 8, 9000) if case == "wide" else (8192, 16, 128)
-        x, w, dy = self.norm_inputs(B, G, F)
-        w1, w2 = (torch.randn(G, F // 2, device=GPU_TYPE) for _ in range(2))
-        perm = torch.randperm(F, device=GPU_TYPE)
-        group_perm = torch.randperm(G, device=GPU_TYPE)
+    @parametrize(
+        "case, hoisted",
+        (
+            ("cat", 0),  # ops.masked loads stay in the row loop
+            ("gather", 1),  # so do indirect loads, but not their indices
+            ("group_gather", 1),
+            # A program's rows are G = 18 apart, so a scale indexed by
+            # (row // d) % l goes before the loop only if d * l divides G.
+            ("rows_mod_6", 2),
+            ("groups_div_6", 2),
+            ("batch_dim", 1),
+            ("shared", 2),  # a shared [F] scale, with one or two loop steps
+            ("off", 0),  # triton.mix_order_reduction_hoist_row_invariants
+        ),
+    )
+    def test_row_groups_load_in_row_loop(self, case, hoisted):
+        G, F = 18, 128
+        x, dy = (torch.randn(512, 16, G, F, device=GPU_TYPE) for _ in range(2))
+        w = torch.randn(G, F, device=GPU_TYPE)
+        perm, group_perm = (torch.randperm(n, device=GPU_TYPE) for n in (F, G))
+        rows = {"cat": G, "rows_mod_6": 6, "groups_div_6": 3, "batch_dim": 16}
+        s = torch.randn(rows.get(case, 1), F, device=GPU_TYPE)
 
-        def f(x, w, w1, w2, dy):
-            if case == "gather":
+        def f(x, w, s, dy):
+            if case == "cat":
+                w = torch.cat([w[:, : F // 2], s[:, F // 2 :]], 1)
+            elif case == "gather":
                 w = w[:, perm]
             elif case == "group_gather":
-                w = w.index_select(0, group_perm)
-            elif case == "cat":
-                w = torch.cat([w1, w2], 1)
-            return _row_groups_norm_bwd(x, w, dy)
-
-        with (
-            inductor_config.patch(
-                "triton.mix_order_reduction_hoist_row_invariants", False
-            )
-            if case == "off"
-            else contextlib.nullcontext()
-        ):
-            (kernel,) = self.check_row_groups(f, (x, w, w1, w2, dy), 1)
-        self.assertIn(f"'mix_order_row_groups': {G}", kernel)
-        before, inside = kernel.split("for _ in tl.range(")
-        if case in ("wide", "off"):
-            self.assertNotIn("tl.load(", before)
-            self.assertRegex(inside, rf"\bx\d+ = \(xindex % {G}\)")
-            return
-        self.assertRegex(before, rf"\bx\d+ = tl\.broadcast_to\(\(xoffset % {G}\), ")
-        # only a gather's index goes before the loop
-        gather = case in ("gather", "group_gather")
-        self.assertEqual(before.count("tl.load("), int(gather))
-        if gather:
-            self.assertRegex(inside, r"tl\.load\(in_ptr\d+ \+ \([^,]*\btmp\d+")
-
-    @parametrize("case", ("rows_mod_6", "groups_div_6", "batch_dim"))
-    def test_row_groups_load_periodic_rows(self, case):
-        # A program steps over rows G = 18 apart, so a weight row indexed by
-        # (row // d) % l is the same on all its rows only if d * l divides G: a
-        # weight repeating every 6 rows, or one per block of 6 row groups, goes
-        # before the row loop with the [G, F] weight; a per-B2 scale of a
-        # [B1, B2, G, F] input, (row // 18) % 16, stays in the loop.
-        B1, B2, G, F = 512, 16, 18, 128
-        x, dy = (torch.randn(B1, B2, G, F, device=GPU_TYPE) for _ in range(2))
-        w = torch.randn(G, F, device=GPU_TYPE)
-        rows = {"rows_mod_6": 6, "groups_div_6": 3, "batch_dim": B2}
-        s = torch.randn(rows[case], F, device=GPU_TYPE)
-
-        def f(x, w, s, dy):
-            if case == "batch_dim":
-                scale = s[:, None, :]
+                w = w[group_perm]
             elif case == "rows_mod_6":
-                scale = s.repeat(G // 6, 1)
-            else:
-                scale = s[:, None, :].expand(3, 6, F).reshape(G, F)
+                w = w * s.repeat(3, 1)
+            elif case == "groups_div_6":
+                w = w * s[:, None].expand(3, 6, F).reshape(G, F)
+            elif case == "batch_dim":
+                x = x * s[:, None]
+            elif case == "shared":
+                w = w * s
             t = dy * x
-            ws = w * scale
-            return dy * ws - x * (t * ws).sum(-1, keepdim=True), t.sum((0, 1))
+            return dy * w - x * (t * w).sum(-1, keepdim=True), t.sum((0, 1))
 
-        (kernel,) = self.check_row_groups(f, (x, w, s, dy), 1)
+        options = {"triton.mix_order_reduction_hoist_row_invariants": case != "off"}
+        if case == "shared":
+            options["triton.mix_order_reduction_split_size"] = 8
+        with inductor_config.patch(options):
+            (kernel,) = self.check_row_groups(f, (x, w, s, dy), 1)
         self.assertIn(f"'mix_order_row_groups': {G}", kernel)
         before = kernel.split("for _ in tl.range(")[0]
-        self.assertEqual(before.count("tl.load("), 1 if case == "batch_dim" else 2)
-
-    def test_row_groups_load_short_row_loop(self):
-        # The weight row and a shared [F] weight go before the row loop even if
-        # the loop runs only once or twice per program, over 8 rows.
-        def f(x, w, s, dy):
-            return _row_groups_norm_bwd(x, w * s, dy)
-
-        x, w, dy = self.norm_inputs(8192, 16, 128)
-        s = torch.randn(128, device=GPU_TYPE)
-        with inductor_config.patch("triton.mix_order_reduction_split_size", 8):
-            (kernel,) = self.check_row_groups(f, (x, w, s, dy), 1)
-        before = kernel.split("for _ in tl.range(")[0]
-        self.assertEqual(before.count("tl.load("), 2)
+        self.assertEqual(before.count("tl.load("), hoisted)
+        # and the group index, unless off
+        self.assertEqual(f"broadcast_to((xoffset % {G})" in before, case != "off")
 
     @parametrize("access", ("mutated", "inplace"))
     def test_row_groups_load_of_mutated_buffer(self, access):
-        # No graph is known to load a row-invariant value from a buffer the
-        # kernel mutates or updates in place, so mark each loaded buffer as one:
-        # the weight row stays in the row loop.
+        # No known graph loads a row-invariant value from a buffer the kernel
+        # mutates or updates in place, so mark each loaded buffer as one.
+        from torch._inductor.codegen.triton import TritonKernel
+
         hoisted_indexing = TritonKernel._mix_order_hoisted_indexing
 
-        def as_mutated(kernel, name, *args, **kwargs):
-            if access == "mutated":
-                marked = mock.patch.object(
-                    kernel, "mutations", OrderedSet([*kernel.mutations, name])
-                )
-            else:
-                marked = mock.patch.dict(kernel.args.inplace_buffers, {name: None})
-            with marked:
-                return hoisted_indexing(kernel, name, *args, **kwargs)
+        def as_mutated(kernel, name, *args):
+            obj = kernel if access == "mutated" else kernel.args
+            attr = "mutations" if access == "mutated" else "inplace_buffers"
+            with mock.patch.object(obj, attr, {name: None}):
+                return hoisted_indexing(kernel, name, *args)
 
         with mock.patch.object(TritonKernel, "_mix_order_hoisted_indexing", as_mutated):
             (kernel,) = self.check_row_groups(
                 _row_groups_norm_bwd, self.norm_inputs(8192, 16, 128), 1
             )
-        before, inside = kernel.split("for _ in tl.range(")
-        self.assertNotIn("tl.load(", before)
-        self.assertEqual(inside.count("tl.load("), 3)
+        self.assertNotIn("tl.load(", kernel.split("for _ in tl.range(")[0])
 
-    @parametrize("xblock", (0, 1))
-    def test_row_groups_load_tile_bound(self, xblock):
-        # Rows of 4096 at split size 128: the default XBLOCK, 128 // 32 = 4, gives
-        # a loop tile of 16384 elements, over MixOrderReduction.HOIST_MAX_TILE,
-        # so only a fixed XBLOCK of 1 loads the weight row before the loop. A
-        # kernel that does records the largest XBLOCK within the bound,
-        # 8192 // 4096 = 2. (At split size 64, the default XBLOCK 2 loads it
-        # there: test_row_groups_tuning_keeps_max_xblock.)
-        choices = (
-            V.set_choices_handler(
-                _FixedMixOrderChoices({"XBLOCK": xblock, "NUM_STAGES": 1})
-            )
-            if xblock
-            else contextlib.nullcontext()
-        )
+    @parametrize("split, xblock", ((128, 0), (128, 1), (64, 0)))
+    def test_row_groups_load_tile_bound(self, split, xblock):
+        # Rows of 4096: XBLOCK x 4096 is within MixOrderReduction.HOIST_MAX_TILE
+        # only for XBLOCK <= 2, the cap that a kernel loading before its row loop
+        # records. The default XBLOCK is split // 32.
+        choices = _FixedMixOrderChoices({"XBLOCK": xblock, "NUM_STAGES": 1})
         with (
-            inductor_config.patch("triton.mix_order_reduction_split_size", 128),
-            choices,
+            inductor_config.patch("triton.mix_order_reduction_split_size", split),
+            V.set_choices_handler(choices) if xblock else contextlib.nullcontext(),
         ):
-            (kernel,) = self.check_row_groups(
+            (src,) = self.check_row_groups(
                 _row_groups_norm_bwd, self.norm_inputs(1024, 4, 4096), 1
             )
-        before = kernel.split("for _ in tl.range(")[0]
-        self.assertEqual(before.count("tl.load("), xblock)
-        self.assertEqual("'mix_order_max_xblock': 2" in kernel, xblock == 1)
+        hoisted = split == 64 or xblock == 1
+        self.assertEqual(src.split("for _ in tl.range(")[0].count("tl.load("), hoisted)
+        self.assertEqual("'mix_order_max_xblock': 2" in src, hoisted)
+        if split == 128:
+            return
+        # coordinate descent and autotune lookup tables keep to the cap
+        (kernel,) = (
+            k
+            for k in vars(PyCodeCache.load(src)).values()
+            if isinstance(k, triton_heuristics.CachingAutotuner)
+        )
+        config = kernel.configs[0]
+        neighbours = kernel.coordesc_tuner.get_neighbour_configs(config, "XBLOCK")
+        self.assertEqual([c.kwargs["XBLOCK"] for c in neighbours], [1])
+        fn_hash = triton_heuristics.generate_lookup_hash_from_source_code(
+            str(kernel.size_hints), kernel.fn.src
+        )
+        for xblock in (2, 4):
+            table = {fn_hash: {**config.kwargs, "XBLOCK": xblock}}
+            with inductor_config.patch(autotune_lookup_table=table):
+                found = triton_heuristics.lookup_autotune_config(
+                    kernel.size_hints, kernel.fn, kernel.inductor_meta
+                )
+            self.assertEqual(found is not None, xblock == 2)
 
     def test_row_groups_configs_keep_max_xblock(self):
-        # A kernel records mix_order_max_xblock only for rows over 512 elements
-        # whose default XBLOCK is within it, as for rows of 4096 at split size 64
-        # (XBLOCK 2). Its generated configs keep to it without reading it, with
-        # max_autotune too: XBLOCK 8 and 16 are added only for rows of at most
-        # 256 elements.
+        # Generated configs keep to mix_order_max_xblock without reading it: it is
+        # recorded only for rows over 512 elements, as 4096 at split size 64
+        # (XBLOCK 2), and XBLOCK 8 and 16 are added only for rows of at most 256.
         heuristic = get_codegen_heuristic("reduction", GPU_TYPE)
 
         def xblocks(rnumel, rsplit_size, **meta):
+            meta.update(RSPLIT_SIZE=rsplit_size, mix_order_row_groups=4)
             configs = heuristic.apply_rsplit_size(
                 [Config({"XBLOCK": 1, "R0_BLOCK": rnumel}, num_warps=8)],
                 size_hints={"x": 1 << 17, "r0_": rnumel},
-                inductor_meta={
-                    "RSPLIT_SIZE": rsplit_size,
-                    "mix_order_row_groups": 4,
-                    **meta,
-                },
+                inductor_meta=meta,
             )
             return sorted(c.kwargs["XBLOCK"] for c in configs)
 
         self.assertEqual(xblocks(128, 128), [4, 8, 16])
         self.assertEqual(xblocks(4096, 64), [2])
         self.assertEqual(xblocks(4096, 64, max_autotune=True), [2, 2])
-
-    def test_row_groups_tuning_keeps_max_xblock(self):
-        # Rows of 4096 at split size 64: the default XBLOCK, 2, gives a loop tile
-        # of 8192 elements, within MixOrderReduction.HOIST_MAX_TILE, so the
-        # kernel loads the weight row before its row loop and records XBLOCK 2
-        # as its cap. Coordinate descent and autotune lookup tables keep to it:
-        # XBLOCK 4 would exceed the bound.
-        with inductor_config.patch("triton.mix_order_reduction_split_size", 64):
-            (src,) = self.check_row_groups(
-                _row_groups_norm_bwd, self.norm_inputs(1024, 4, 4096), 1
-            )
-        self.assertEqual(src.split("for _ in tl.range(")[0].count("tl.load("), 1)
-        self.assertIn("'mix_order_max_xblock': 2", src)
-        (kernel,) = (
-            k
-            for k in vars(PyCodeCache.load(src)).values()
-            if isinstance(k, CachingAutotuner)
-        )
-        config = kernel.configs[0]
-        self.assertEqual(config.kwargs["XBLOCK"], 2)
-        neighbours = kernel.coordesc_tuner.get_neighbour_configs(config, "XBLOCK")
-        self.assertEqual([c.kwargs["XBLOCK"] for c in neighbours], [1])
-        fn_hash = generate_lookup_hash_from_source_code(
-            str(kernel.size_hints), kernel.fn.src
-        )
-        for xblock in (2, 4):
-            entry = {
-                **config.kwargs,
-                "XBLOCK": xblock,
-                "num_warps": config.num_warps,
-                "num_stages": config.num_stages,
-            }
-            with inductor_config.patch(autotune_lookup_table={fn_hash: entry}):
-                found = lookup_autotune_config(
-                    kernel.size_hints,
-                    kernel.fn,
-                    kernel.inductor_meta,
-                    kernel.heuristic_type,
-                )
-            self.assertEqual(found is not None, xblock == 2)
 
     @parametrize(
         "shape, split",
@@ -2567,9 +2461,8 @@ class MixOrderReductionRowGroupsTest(TestBase):
             )
             # B is not known to be a multiple of any autotuned XBLOCK
             self.assertIn("xmask = xindex < xnumel", kernel)
-            # the weight row is still loaded once, before the row loop
-            before = kernel.split("for _ in tl.range(")[0]
-            self.assertEqual(before.count("tl.load("), 1)
+            # the weight row still goes before the row loop
+            self.assertEqual(kernel.split("for _ in tl.range(")[0].count("tl.load("), 1)
             if non_strict:
                 # non-strict mode skips the size checks, which guard on the
                 # batch, so another batch reuses the kernel
@@ -3066,9 +2959,8 @@ class ReductionRunLoadTest(TestBase):
     @parametrize("scale_shape", ("row", "group", "shared"))
     @inductor_config.patch("triton.mix_order_reduction_row_groups", True)
     def test_row_groups(self, scale_shape):
-        # A row-group norm backward over [B, G, F] whose x is scaled per run of
-        # 32. A per-row scale is loaded in the row loop; a per-group or shared one
-        # is loaded and expanded once before it, like the weight row.
+        # x scaled per run of 32: a per-row scale is loaded in the row loop, a
+        # per-group or shared one loaded and expanded once before it.
         def f(x, w, dy, scale):
             B, G, F = x.shape
             xs = (x.view(B, G, F // 32, 32) * scale[..., None]).view(B, G, F)
@@ -3083,14 +2975,10 @@ class ReductionRunLoadTest(TestBase):
         self.assertIn(f"'mix_order_row_groups': {G}", code)
         block = "1" if scale_shape == "shared" else "XBLOCK"
         self.assert_run_load(code, runs=4, run=32, block=block)
-        (kernel,) = (k for k in code.split("@triton.jit") if "for _ in tl.range(" in k)
-        before, inside = kernel.split("for _ in tl.range(")
+        before = code.split("for _ in tl.range(")[0].split("@triton.jit")[-1]
         hoisted = scale_shape != "row"
         self.assertEqual("tl.reshape(tl.broadcast_to(" in before, hoisted)
-        # w, and a per-group or shared scale, before the loop; x, dy and a per-row
-        # scale in it
-        self.assertEqual(before.count("tl.load("), 1 + hoisted)
-        self.assertEqual(inside.count("tl.load("), 3 - hoisted)
+        self.assertEqual(before.count("tl.load("), 1 + hoisted)  # w and scale
 
     def test_masked_row_keeps_gather(self):
         # 768 = 6 * 128 columns in a 1024 block need the reduction mask

@@ -92,8 +92,7 @@ def is_valid_mix_order_reduction_config(
         is_valid_mix_order_reduction_xblock(
             xblock,
             rsplit_size,
-            # lower for row-group kernels that load values before their row loop,
-            # see TritonKernel.inductor_meta_per_kernel
+            # lower for some row-group kernels, see inductor_meta_per_kernel
             inductor_meta.get("mix_order_max_xblock", TRITON_MAX_MIX_ORDER_XBLOCK),
         )
         and xblock >= min_xblock
