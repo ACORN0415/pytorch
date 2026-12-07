@@ -9296,6 +9296,42 @@ def meta_grouped_mm(
     )
 
 
+@register_meta(aten._moe_checkpoint_route)
+def meta_moe_checkpoint_route(
+    expert_ids: Tensor, num_experts: int, window_tokens: int
+) -> tuple[Tensor, Tensor]:
+    torch._check(expert_ids.dim() == 2, lambda: "expert_ids must be 2D (tokens, top_k)")
+    windows = (expert_ids.shape[0] + window_tokens - 1) // window_tokens
+    return (
+        expert_ids.new_empty(num_experts, dtype=torch.int32),
+        expert_ids.new_empty((windows - 1, num_experts), dtype=torch.uint16),
+    )
+
+
+@register_meta(aten._moe_checkpoint_permute)
+def meta_moe_checkpoint_permute(
+    expert_ids: Tensor,
+    offsets: Tensor,
+    checkpoints: Tensor,
+    window_tokens: int,
+    expert_order: bool,
+) -> Tensor:
+    return expert_ids.new_empty(expert_ids.numel(), dtype=torch.int32)
+
+
+@register_meta(aten._moe_checkpoint_combine)
+def meta_moe_checkpoint_combine(
+    expert_output: Tensor,
+    expert_ids: Tensor,
+    probs: Tensor,
+    offsets: Tensor,
+    checkpoints: Tensor,
+    window_tokens: int,
+) -> Tensor:
+    torch._check(expert_ids.dim() == 2, lambda: "expert_ids must be 2D (tokens, top_k)")
+    return expert_output.new_empty((expert_ids.shape[0], expert_output.shape[1]))
+
+
 @register_meta([aten._scaled_grouped_mm])
 def meta_scaled_grouped_mm(
     mat_a: torch.Tensor,

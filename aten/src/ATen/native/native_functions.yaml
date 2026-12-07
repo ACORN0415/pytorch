@@ -7223,6 +7223,24 @@
     CompositeExplicitAutograd: _grouped_mm_out
     CUDA: _grouped_mm_out_cuda
 
+- func: _moe_checkpoint_route(Tensor expert_ids, int num_experts, int window_tokens) -> (Tensor, Tensor)
+  variants: function
+  dispatch:
+    CPU: _moe_checkpoint_route_cpu
+    CUDA: _moe_checkpoint_route_cuda
+
+- func: _moe_checkpoint_permute(Tensor expert_ids, Tensor offsets, Tensor checkpoints, int window_tokens, bool expert_order) -> Tensor
+  variants: function
+  dispatch:
+    CPU: _moe_checkpoint_permute_cpu
+    CUDA: _moe_checkpoint_permute_cuda
+
+- func: _moe_checkpoint_combine(Tensor expert_output, Tensor expert_ids, Tensor probs, Tensor offsets, Tensor checkpoints, int window_tokens) -> Tensor
+  variants: function
+  dispatch:
+    CPU: _moe_checkpoint_combine_cpu
+    CUDA: _moe_checkpoint_combine_cuda
+
 # NOTE [ Sparse: autograd and API ]
 #
 #
