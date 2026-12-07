@@ -331,11 +331,9 @@ def _is_loop_carried_compile_error(e: Exception) -> bool:
 # and the host sums the splits. So the x mask can be dropped only if every
 # possible XBLOCK divides B, and the rows are not block pointer or TMA blocks.
 #
-# The outer reductions may also read tiles that the row side stores (e.g.
-# dy * x_hat) at the elements stored in the same iteration, if nothing outside
-# the kernel uses them (forwarded_tiles). The store cache, keyed by buffer name,
-# serves those loads, and the kernel drops the stores. Such pairs also need
-# more row groups or outer outputs (can_forward_tiles).
+# The outer side may also read tiles that the row side stores (e.g. dy * x_hat)
+# at the stored elements, if nothing outside the kernel uses them
+# (forwarded_tiles). The store cache serves those loads; the stores are dropped.
 
 
 @dataclasses.dataclass(frozen=True)
@@ -630,12 +628,10 @@ class MixOrderReduction:
         cls, snode: BaseSchedulerNode, stores: dict[str, MemoryDep]
     ) -> bool:
         """
-        Whether reduction snode, in a mix-order kernel, loads each buffer in
-        stores (normalized deps of the stores in the kernel) only at the element
-        stored in the same iteration: the store cache, keyed by buffer name,
-        can serve only that element.
+        Whether reduction snode, with any split cancelled, loads each buffer in
+        stores (normalized store deps) only at the element stored in the same
+        iteration, the only one the store cache can serve.
         """
-        # cancels any split, as codegen does before the loads
         loads = cls.reduction_loads(snode)
         return loads is not None and all(
             dep.normalize() == stores[dep.name] for dep in loads if dep.name in stores
@@ -692,8 +688,7 @@ class MixOrderReduction:
         the workspace finish, nor did narrower rows than ROW_GROUPS_MIN_COLS
         (16-bit) or ROW_GROUPS_MIN_COLS_32BIT.
         """
-        # the narrowest common full read; 16-bit if there is none (an outer side
-        # that reads only forwarded tiles)
+        # the narrowest common full read, or 16-bit if only tiles are read
         itemsize = min(
             (V.graph.get_dtype(buf).itemsize for buf in common_reads), default=2
         )
@@ -711,11 +706,9 @@ class MixOrderReduction:
         """
         Match outer_nodes' loads of buffers that row_nodes store with those stores;
         () if the sides are independent. None if the row side depends on the outer
-        side, the outer side depends on it through a node outside the kernel
-        (Scheduler.has_intermediate_node), or a buffer is not a tile: nrow *
-        ncol elements used only by the row side and the outer reductions, which
-        read it at the stored element. row_nodes[0] holds the row reduction. See
-        Note [Mix-order reductions over row groups].
+        side, a node outside the kernel lies between them (has_intermediate_node),
+        or a buffer is not a tile: nrow * ncol elements used only in the kernel and
+        read at the stored element. row_nodes[0] holds the row reduction.
         """
         row_node = row_nodes[0]
         if not row_node.is_reduction():
@@ -752,8 +745,8 @@ class MixOrderReduction:
             for snode in node.get_nodes()
             if snode.is_reduction()
         ]
-        # Users outside the kernel (graph outputs; outer-side pointwise nodes run
-        # after it) need the tile stored, rows G apart: slower than two kernels.
+        # Users outside the kernel (graph outputs, outer-side pointwise nodes) need the
+        # tile stored with rows G apart, which is slower than two kernels.
         kernel_ops = row_ops | OrderedSet(n.get_name() for n in outer_reductions)
         nrow, ncol = cls.get_numel_rnumel(row_node)
         if not all(
@@ -790,10 +783,8 @@ class MixOrderReduction:
     ) -> bool:
         """
         Whether outer_nodes read what row_nodes store only as forwarded tiles
-        (forwarded_tiles) and, if they read any, whether forwarding pays off:
-        on top of row_groups_profitable, it needs FORWARDING_MIN_ROW_GROUPS row
-        groups or FORWARDING_MIN_OUTPUTS outer outputs (G * F); 8 row groups of
-        128 elements were slower than two kernels.
+        and, if they read any, forwarding pays off: it needs FORWARDING_MIN_ROW_GROUPS
+        row groups or FORWARDING_MIN_OUTPUTS outputs; 8 groups of 128 were slower.
         """
         tiles = cls.forwarded_tiles(row_nodes, outer_nodes)
         if tiles is None:
@@ -907,9 +898,8 @@ class MixOrderReduction:
         if not (mixed or cls.row_groups_enabled(device)):
             return None
 
-        # Mix-order reductions are sibling reductions, not producer-consumer,
-        # except that outer reductions over row groups may read row-side tiles
-        # (can_forward_tiles).
+        # Mix-order reductions are sibling reductions, except that outer
+        # reductions over row groups may read row-side tiles.
         dependent = bool(node1.ancestors & node2.get_operation_names()) or bool(
             node2.ancestors & node1.get_operation_names()
         )
@@ -5435,8 +5425,7 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         """Check whether node2 can join the row or outer side (node1).
 
         other_nodes holds the opposite side, which must stay independent of
-        both node1 and the joiner, except that outer reductions over row groups
-        may read forwarded tiles (MixOrderReduction.can_forward_tiles).
+        both node1 and the joiner, except through forwarded tiles.
         """
         if isinstance(node1, FusedMixOrderReductions):
             raise AssertionError("expected node1 to not be a FusedMixOrderReductions")
@@ -5462,12 +5451,10 @@ class FusedMixOrderReductions(FusedSchedulerNode):
             allow_mix_order_reduction=False,
         )
         # An outer reduction that could pair with the row side joins as another
-        # partner if it reads row-side tiles or the pair forwards some, even if
-        # it shares no data with the outer side: with a bias gradient, dw reads
-        # only a tile and db only inputs, and either may pair first. The choices
-        # hook still decides whether it shares the outer side's kernel, scored by
-        # the data it shares with the row side: it may share none with the outer
-        # side, a score the default hook refuses.
+        # partner if it reads row-side tiles or the pair forwards some, though it
+        # may share no data with the outer side (dw reads only a tile, db only
+        # inputs). The choices hook still decides, given the data shared with the
+        # row side, as the default hook refuses a zero score.
         pairs_with_row_side = (
             not fuses
             and node1 is self.node2
@@ -5521,7 +5508,6 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                     if node1 is self.node1
                     else (other_nodes, (node1, node2))
                 )
-                # the outer side may read tiles that the row side stores
                 if not MixOrderReduction.can_forward_tiles(
                     row_nodes, outer_nodes, self.row_groups
                 ):
@@ -12304,8 +12290,7 @@ class Scheduler:
             # node2 depends on node1 outputs
             backend = self.get_backend(device)
             extra_matches = staged_matches
-            # A dependent mix-order pair reduces, in node2, tiles that node1
-            # stores, at the stored elements; only pairs over row groups do.
+            # node2 may reduce tiles that node1 stores, in a pair over row groups
             if (
                 staged_matches is None
                 and allow_mix_order_reduction

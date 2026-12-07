@@ -783,9 +783,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
 
     def same_element(self, a: sympy.Expr, b: sympy.Expr) -> bool:
         """
-        Whether indices a and b address the same element in every iteration:
-        equal once each range-tree entry is written over its root index, with
-        the roots' ranges, so that splits of one loop compare equal.
+        Whether a and b address the same element in every iteration, once
+        range-tree entries are written over their roots (splits of one loop).
         """
         if a == b:
             return True
@@ -3753,8 +3752,7 @@ class SIMDScheduling(BaseScheduling):
         node1, node2 = node.node1, node.node2
         forwarded = node.forwarded_buffers
 
-        # Make sure there are no producer/consumer relationship, except that
-        # node2 may read the tiles that node1 forwards
+        # Make sure there are no producer/consumer relationship, except forwarded tiles
         if forwarded:
             reads = OrderedSet(dep.name for dep in node2.unmet_dependencies)
             if node1.ancestors & node2.get_operation_names() or not (
@@ -3993,8 +3991,7 @@ class SIMDScheduling(BaseScheduling):
                 converted.group = (converted.group[0], (numel, rnumel))
             converted_nodes.append(converted)
         # The row side comes first, so the store cache serves node2's loads of
-        # the forwarded tiles. Their stores go, and a load that misses the cache
-        # fails in KernelArgs.input.
+        # forwarded tiles. Their stores are removed, so a cache miss fails.
         node_schedule = self.generate_node_schedule(
             node1.get_nodes() + converted_nodes, numel, rnumel
         )

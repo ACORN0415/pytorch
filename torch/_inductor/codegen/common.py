@@ -2517,8 +2517,7 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         self.cse: CSE[CSEVariableType, Any] = CSE(self.newvar_prefix, self.suffix)
         self.must_keep_buffers: OrderedSet[str] = OrderedSet()
         self.store_buffer_names: OrderedSet[str] = OrderedSet()
-        # Mix-order tiles served by the store cache, and the index of their store
-        # (see SIMDScheduling._codegen_mix_order_reduction).
+        # mix-order tiles that the store cache serves, and their store indices
         self.forwarded_buffers: OrderedSet[str] = OrderedSet()
         self.forwarded_store_index: dict[str, sympy.Expr] = {}
         self.store_buffer_counts: dict[str, int] = {}
@@ -2738,10 +2737,7 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         super().__exit__(exc_type, exc_val, exc_tb)
 
     def check_forwarded_load(self, name: str, index: sympy.Expr) -> None:
-        """
-        A load of a forwarded tile, which the store cache serves whatever the
-        index, must read the element stored in the same iteration.
-        """
+        """A forwarded tile must be loaded where stored: the cache ignores the index."""
         stored = self.forwarded_store_index.get(name)
         if stored is None or not self.same_element(stored, index):
             raise AssertionError(
