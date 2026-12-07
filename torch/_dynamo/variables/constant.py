@@ -18,7 +18,7 @@ from typing_extensions import TypeIs
 import torch
 from torch._dynamo.source import GetItemSource
 
-from .. import graph_break_hints, variables
+from .. import config, graph_break_hints, variables
 from ..exc import raise_observed_exception, unimplemented, unimplemented_identity
 from ..utils import common_constant_types, is_identity_singleton, np, unpack_iterable
 from .base import (
@@ -739,7 +739,15 @@ class FakeIdVariable(VariableTracker):
 
     def guard_as_python_constant(self) -> int:
         if self.kind is FakeValueKind.HASH:
-            unimplemented_identity("Conversion of compile-time-only hash value")
+            from ..symbolic_convert import InstructionTranslator
+
+            tx = InstructionTranslator.current_tx()
+            unimplemented_identity(
+                "Conversion of compile-time-only hash value",
+                cache_eager=not (
+                    tx.export or tx.output.package or config.caching_precompile
+                ),
+            )
         return self.value
 
     def is_python_constant(self) -> bool:
@@ -752,8 +760,7 @@ class FakeIdVariable(VariableTracker):
         return hash(self.value), True
 
     def tp_repr_impl(self, tx: InstructionTranslatorBase) -> VariableTracker:
-        if self.kind is FakeValueKind.HASH:
-            unimplemented_identity("Conversion of compile-time-only hash value")
+        self.guard_as_python_constant()
         return _IdStringVariable.from_id(self)
 
     def nb_bool_impl(self, tx: InstructionTranslatorBase) -> VariableTracker:
