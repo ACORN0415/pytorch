@@ -166,6 +166,8 @@ class _GuardsStateUnpickler(pickle.Unpickler):
 def load_guards_state(guards_state: bytes) -> Any:
     from torch._subclasses.fake_tensor import unset_fake_temporarily
 
+    from .guards import GuardsState
+
     try:
         import torch.distributed.fsdp._fully_shard._fully_shard as _fully_shard
 
@@ -176,7 +178,13 @@ def load_guards_state(guards_state: bytes) -> Any:
     # tensors; from_meta_and_device rejects fakes. Other active dispatch modes
     # still apply.
     with ctx, unset_fake_temporarily():
-        return _GuardsStateUnpickler(io.BytesIO(guards_state)).load()
+        state = _GuardsStateUnpickler(io.BytesIO(guards_state)).load()
+        # Earlier artifacts recorded no constant-result globals to restore.
+        if isinstance(state, GuardsState) and not hasattr(
+            state.output_graph, "constant_result_names"
+        ):
+            state.output_graph.constant_result_names = set()
+        return state
 
 
 def load_guard_manager(
@@ -1000,6 +1008,10 @@ class CompilePackage:
             guards_state = load_guards_state(guarded_code.guards_state)
         runtime_global_scope = sys.modules[python_module].__dict__
         output_graph = guards_state.output_graph
+        # Leave pre-existing constants under their original owner when uninstalling.
+        for name in output_graph.constant_result_names:
+            if name not in runtime_global_scope:
+                self._installation.bind(module, name, output_graph.global_scope[name])
         if builtin_dict_name := output_graph.name_of_builtins_dict_key_in_fglobals:
             _seed_builtins_dict(runtime_global_scope, builtin_dict_name)
         # After the builtins dict above, which a recorded source can be rooted at.
