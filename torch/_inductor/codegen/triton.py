@@ -5203,9 +5203,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             # already in the loop's shape, or a run load, which stays compact (a
             # shared one is expanded to [1, R0_BLOCK] before the loop)
             return dataclasses.replace(indexing, mask_vars=mask_vars)
-        # Values of the reduction index alone get a tile-shaped pointer: a
-        # [1, R0_BLOCK] load held across the loop was slower, as the loop converts
-        # its layout to combine it with [XBLOCK, R0_BLOCK] tiles.
+        # Other values of the reduction index alone get a tile-shaped pointer: a
+        # direct [1, R0_BLOCK] load took its own layout, which the loop converted
+        # bf16 tiles to (slower, measured without row groups).
         shape = self.dense_size_list()
         shape_str = f"[{', '.join(map(str, shape))}]"
         return dataclasses.replace(
