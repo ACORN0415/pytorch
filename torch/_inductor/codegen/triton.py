@@ -5126,7 +5126,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     def _mix_order_row_loop_xblock(self) -> int:
         """XBLOCK of a mix-order kernel: the heuristic's, or the fixed config's."""
-        if self.fixed_config and "XBLOCK" in self.fixed_config:
+        if self.fixed_config:
             return self.fixed_config["XBLOCK"]
         rblock = self._get_persistent_reduction_block(self.numels["r0_"])
         return mix_order_reduction_xblock(self.rsplit_size, rblock)
