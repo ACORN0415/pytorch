@@ -52,7 +52,6 @@ from ..utils import (
     iter_contains,
     no_keywords,
     no_positional,
-    odict_values,
     raise_args_mismatch,
     range_iterator,
     set_example_value,
@@ -140,7 +139,6 @@ class BaseListVariable(VariableTracker):
             slice: SliceVariable,
             torch.Size: SizeVariable,
             tuple: TupleVariable,
-            odict_values: ListVariable,
             torch.nn.ParameterList: ListVariable,
             torch.nn.ModuleList: ListVariable,
             collections.deque: DequeVariable,
@@ -536,7 +534,7 @@ class BaseListVariable(VariableTracker):
 
         # CPython has a series of checks to optimize list.extend for different data types
         # ref: https://github.com/python/cpython/blob/0fd4fd4496c557b68477a99c1c231a5870c91daf/Objects/listobject.c#L1389-L1444
-        from .dicts import ConstDictVariable
+        from .dicts import ConstDictVariable, DictViewVariable, OrderedDictVariable
         from .sets import (
             DictKeySetVariable,
             FrozensetVariable,
@@ -545,6 +543,11 @@ class BaseListVariable(VariableTracker):
         )
         from .user_defined import UserDefinedObjectVariable
 
+        if isinstance(args[0], OrderedDictVariable) or (
+            isinstance(args[0], DictViewVariable) and args[0].is_ordered
+        ):
+            # An ordered key lookup can run user code between appends.
+            args = [generic_getiter(tx, args[0])]
         sz = len(self.items)
         if istype(args[0], (ListVariable, TupleVariable)):
             self.items.extend(args[0].items)
@@ -560,6 +563,8 @@ class BaseListVariable(VariableTracker):
                 OrderedSetVariable,
             ),
         ):
+            if isinstance(args[0], ConstDictVariable):
+                args[0].install_dict_order_guard(tx)
             items = [item.vt for item in args[0].items]
             self.items.extend(items)
         elif isinstance(args[0], ConstantVariable):

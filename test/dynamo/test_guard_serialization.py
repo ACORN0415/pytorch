@@ -9,6 +9,7 @@ import dataclasses
 import datetime
 import enum
 import functools
+import gc
 import io
 import itertools
 import math
@@ -35,6 +36,7 @@ import torch.fx.graph as fx_graph
 import torch.onnx.operators
 import torch.utils.cpp_extension
 from torch._C._dynamo.eval_frame import _debug_get_precompile_entries
+from torch._dynamo.aot_compile import AOTCompiledFunction
 from torch._dynamo.bytecode_transformation import transform_code_object
 from torch._dynamo.comptime import comptime
 from torch._dynamo.exc import PackageError
@@ -1779,6 +1781,10 @@ if isinstance(_generic_class_getitem, types.ClassMethodDescriptorType):
     _RAW_DESCRIPTORS.append(_generic_class_getitem)
 
 
+class _FrozenSetSubclass(frozenset):
+    pass
+
+
 class _ODictSubclass(collections.OrderedDict):
     __slots__ = ("slot",)
 
@@ -1811,11 +1817,13 @@ class _NormalizingODict(collections.OrderedDict):
         super().__setitem__(key.lower() if isinstance(key, str) else key, value)
 
 
-class _ODictGetState(collections.OrderedDict):
+class _ODictCustomInit(collections.OrderedDict):
     def __init__(self):
         super().__init__(constructor=0)
         self.__dict__ = _DictState(recreated="constructor", saved=0)
 
+
+class _ODictGetState(_ODictCustomInit):
     def __getstate__(self):
         return {"saved": self.saved} if self.saved is not None else None
 
@@ -1874,6 +1882,15 @@ class _ODictStateHooks(collections.OrderedDict):
 class _ODictSlotsState(_ODictSubclass):
     def __getstate__(self):
         return {"saved": self.saved}, {"slot": self.slot}
+
+
+class _ODictLookup(collections.OrderedDict):
+    keys = OrderedDict.keys
+    __getattribute__ = _DictLookup.__getattribute__
+
+
+class _ODictGetattr(collections.OrderedDict):
+    __getattr__ = _DictLookup.__getattribute__
 
 
 @instantiate_parametrized_tests
@@ -2621,7 +2638,8 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
             self.assertRaises(RuntimeError, load_guards_state, buf.getvalue())
         lookup.assert_called_once_with("__setstate__")
 
-    def test_state_traversal_bypasses_user_attribute_lookup_and_equality(self):
+    @parametrize("annotate", [False, True])
+    def test_state_traversal_bypasses_user_lookup_and_equality(self, annotate):
         class Meta(type):
             def __eq__(cls, other):
                 raise AssertionError("Pickle protocol lookup must not compare classes")
@@ -2630,6 +2648,8 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
                 return hash(PlainDict)
 
         class Key:
+            __hash__ = mock.Mock(return_value=0)
+
             @property
             def __class__(self):
                 raise AssertionError("Required-state traversal must not read __class__")
@@ -2638,8 +2658,12 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
         mapping, plain, key = mapping_type(), PlainDict(), Key()
         key.state = [{"saved": _Mode.FAST}]
         pickler = GuardsStatePickler({id(key): key}, {}, {}, {}, io.BytesIO())
+        annotation = (
+            {"view": (OrderedDict.fromkeys([key]).keys(),)} if annotate else None
+        )
+        Key.__hash__.side_effect = AssertionError("rehash")
         with mock.patch.dict(copyreg.dispatch_table, {mapping_type: tuple}):
-            pickler.prune_scopes({}, {}, [mapping, plain])
+            pickler.prune_scopes({}, {}, [mapping, plain], annotation=annotation)
         self.assertNotIn(id(mapping), pickler._pruned_dictionary_ids)
         self.assertIn(id(plain), pickler._pruned_dictionary_ids)
         pickler._retain_required_state((key,))
@@ -2696,8 +2720,38 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
         if mapping_type is _ODictCustomState:
             mapping.__dict__ = _DictState()
             mapping.saved = vars(mapping)
+        mapping.view = mapping.keys()
         loaded, attrs = self._roundtrip_ordered_dict((mapping, vars(mapping)), mapping)
         self.assertIs(vars(loaded), attrs)
+        self.assertIs(gc.get_referents(loaded.view)[0], loaded)
+
+    @mock.patch.object(GuardsStatePickler, "_retain_dict_aliases")
+    def test_custom_reducer_skips_unused_alias_scan(self, scan):
+        value = ReduceDictionary(DictionaryToken())
+        saved = self._roundtrip_pruned({"data": value}, [value])
+        self.assertIsInstance(saved["data"]["token"], DictionaryToken)
+        scan.assert_not_called()
+
+    @parametrize("kind", [dict, OrderedDict])
+    def test_late_keys_view_owner(self, kind):
+        module = torch.nn.Module()
+        module.hidden = kind(a=1)
+        view = module.hidden.keys()
+        roots = {"module": module, "payload": _CopyregToItself()}
+        reducers = {_CopyregToItself: lambda _: (list, ([view],))}
+        with mock.patch.dict(copyreg.dispatch_table, reducers):
+            payload_first = dict(reversed(roots.items()))
+            for scope, owners in (
+                (roots, []),
+                (payload_first, []),
+                (roots, [module.hidden]),
+            ):
+                saved = self._roundtrip_pruned(scope, owners, *owners)
+                (restored,) = saved["payload"]
+                self.assertIs(gc.get_referents(restored)[0], saved["module"].hidden)
+                self.assertIs(type(restored), type(view))
+                saved["module"].hidden["new"] = 2
+                self.assertEqual(list(restored), ["a", "new"])
 
     def test_ordered_dict_unlinked_storage_uses_native_pickle(self):
         mapping = collections.OrderedDict(a=1)
@@ -3431,6 +3485,9 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
         self.assertTrue(_cell_is_empty(load_guards_state(buf.getvalue())["cell"]))
 
     def test_reduce_dict_keys_type(self):
+        self.assertEqual(list(GuardsStatePickler._unpickle_dict_keys(["a"])), ["a"])
+        d = type("Mapping", (dict,), {"__class__": list})()
+        self.assertIs(gc.get_referents(GuardsStatePickler._unpickle_dict_keys(d))[0], d)
         dict_keys = type({}.keys())
         buf = io.BytesIO()
         GuardsStatePickler({}, {}, {}, {}, buf).dump({"t": dict_keys})
@@ -4698,6 +4755,9 @@ class TestGuardSerialization(TestGuardSerializationBase):
         ref, loaded = self._test_serialization(
             "ORDERED_DICT_ORDER_MATCH", fn, x, mapping
         )
+        order = (1, 0) if reordered else (0, 1)
+        for manager in (ref, loaded):
+            self.assertIn(f"== {order!r}", str(manager))
         self._test_check_fn(ref, loaded, {"x": x, "mapping": mapping}, True)
         mapping.move_to_end("b" if reordered else "a")
         self._test_check_fn(ref, loaded, {"x": x, "mapping": mapping}, False)
@@ -6041,30 +6101,59 @@ class TestGuardSerialization(TestGuardSerializationBase):
         self._test_check_fn(ref, loaded, inputs(3), True)
         self._test_check_fn(ref, loaded, inputs(4), False)
 
+    @parametrize("as_view", [False, True])
     @parametrize("iterate", [False, True])
     @parametrize(
         "mapping_type",
         [dict, LockDict, OrderedDict, functools.partial(defaultdict, list)],
     )
-    def test_dictionary_keys_prune_unused_values(self, iterate, mapping_type):
+    def test_dictionary_keys_prune_unused_values(self, as_view, iterate, mapping_type):
         def fn(x, cfg):
             return x + len(cfg), tuple(cfg) if iterate else None
 
         mapping = mapping_type(a=threading.Lock(), b=threading.Lock())
         if mapping_type is collections.OrderedDict:
             mapping.unused = threading.Lock()
-        inputs = {"x": torch.ones(1), "cfg": mapping}
+        inputs = {"x": torch.ones(1), "cfg": mapping.keys() if as_view else mapping}
 
         structure = ("TYPE_MATCH", "SEQUENCE_LENGTH")
         order = ("DICT_KEYS_MATCH", "ORDERED_DICT_ORDER_MATCH")
         check = self._roundtrip_checks(structure + order, fn, inputs)
-        check({**inputs, "cfg": mapping_type(a=1, b=2)}, True)
+        fresh = mapping_type(a=1, b=2)
+        check({**inputs, "cfg": fresh.keys() if as_view else fresh}, True)
         saved = self._saved_scope["cfg"]
+        if as_view:
+            saved = gc.get_referents(saved)[0]
         self.assertEqual(list(saved), ["a", "b"])
         self.assertIsInstance(saved["a"], _Missing)
         self.assertIsInstance(saved["b"], _Missing)
-        mapping["c"] = mapping.pop("b")
+        value = mapping.pop("b")
         check(inputs, False)
+        mapping["c"] = value
+        check(inputs, as_view and mapping_type in (dict, OrderedDict) and not iterate)
+
+    @parametrize("use_mode", [False, True])
+    @parametrize(
+        "mapping_type",
+        [dict, LockDict, _ODictCustomInit, functools.partial(defaultdict, list)],
+    )
+    def test_keys_views_in_mode_or_annotation(self, use_mode, mapping_type):
+        other = mapping_type()
+        other.update(a=threading.Lock(), b=1)
+        if isinstance(other, OrderedDict):
+            del other["constructor"]
+            other.move_to_end("a")
+        mode = GlobalTorchFunctionMode()
+        mode.views = (dict.keys(other), other.keys())
+        with mode if use_mode else torch.fx.traceback.annotate({"views": mode.views}):
+            self._test_serialization("TENSOR_MATCH", lambda x: x + 1, torch.ones(1))
+        graph = load_guards_state(self._cached_guards_state).output_graph
+        modes = graph.torch_function_mode_stack
+        first, second = modes[-1].views if use_mode else graph.fx_annotation["views"]
+        self.assertEqual(([*second], type(second)), ([*other], type(other.keys())))
+        owner = gc.get_referents(first)[0]
+        self.assertIs(owner, gc.get_referents(second)[0])
+        self.assertIs(type(owner), type(other))
 
     @parametrize(
         "mapping_type",
@@ -6574,6 +6663,21 @@ class TestGuardSerialization(TestGuardSerializationBase):
         with torch._functorch.eager_transforms.grad_increment_nesting():
             self._test_check_fn(ref, loaded, {"x": x}, False)
 
+    def test_set_copy_order_after_round_trip(self):
+        def fn(x, keys):
+            return x + next(iter(keys.copy()))
+
+        x = torch.ones(1)
+        values = (38, 88, 444, 428, 17)
+        sparse, compact = _FrozenSetSubclass(values), _FrozenSetSubclass(set(values))
+        self.assertNotEqual(tuple(sparse), tuple(sparse.copy()))
+        self.assertEqual(tuple(compact), tuple(compact.copy()))
+        ref, loaded = self._test_serialization("SET_COPY_ORDER", fn, x, sparse)
+        self._test_check_fn(
+            ref, loaded, {"x": x, "keys": _FrozenSetSubclass(values)}, True
+        )
+        self._test_check_fn(ref, loaded, {"x": x, "keys": compact}, False)
+
     def test_duplicate_input(self):
         def fn(x, x_):
             return x + x_
@@ -6688,6 +6792,12 @@ class TestGuardSerialization(TestGuardSerializationBase):
 
         x = torch.ones(2)
         module = make_module((False, True))
+        inputs = {"x": x, "module": module}
+        order = self._roundtrip_checks("ORDERED_DICT_ORDER_MATCH", fn, inputs)
+        fresh = make_module((False, True))
+        order({**inputs, "module": fresh}, True)
+        fresh._forward_hooks.move_to_end(next(iter(fresh._forward_hooks)))
+        order({**inputs, "module": fresh}, False)
         ref, loaded = self._serialize_hook_guards(fn, x, module)
         self.assertIn("== (False, True)", str(ref))
         self.assertIn("== (False, True)", str(loaded))
@@ -7534,6 +7644,76 @@ class TestGuardSerialization(TestGuardSerializationBase):
         finally:
             dist.destroy_process_group()
             tmpfile.close()
+
+    @parametrize("kind", [_ODictLookup, _ODictSubclass])
+    @parametrize("strict", [False, True])
+    def test_ordered_dict_view_namespace_after_load(self, kind, strict):
+        options = {"guard_filter_fn": lambda gs: [True] * len(gs)} if strict else {}
+
+        @torch.compile(backend="eager", fullgraph=True, options=options)
+        def fn(x, mapping):
+            return x + len(mapping.keys())
+
+        x, mapping = torch.ones(1), kind(a=1)
+        mapping.hits = 0
+        compiled = fn.aot_compile(((x, mapping), {}))
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        mapping.hits += 1
+        self.assertEqual(loaded(x, mapping), x + 1)
+        with mock.patch.dict(vars(mapping), {"keys": lambda: ("a", "b")}):
+            self.assertFalse(loaded.guard_check(x, mapping))
+        with mock.patch.object(kind, "keys", lambda self: ("a", "b")):
+            self.assertFalse(loaded.guard_check(x, mapping))
+            loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+            self.assertFalse(loaded.guard_check(x, mapping))
+
+    @parametrize("view_cls", [dict, OrderedDict])
+    @parametrize("empty", [False, True])
+    @parametrize("walk", [False, True])
+    @parametrize(
+        "kind", [OrderedDict, _ODictSubclass, _ODictNoKeys, _ODictLookup, _ODictGetattr]
+    )
+    def test_ordered_owner_keys_input_serialization(self, view_cls, empty, walk, kind):
+        preserve = kind is not OrderedDict
+
+        def fn(x, view, owner):
+            return x + len(owner), tuple(view) if walk else len(view)
+
+        def inputs():
+            value = ["saved"] if preserve else threading.Lock()
+            owner = kind() if empty else kind(a=1, b=value)
+            view = view_cls.keys(owner)
+            if not empty:
+                owner.move_to_end("a")
+            if preserve:
+                owner.tag, owner.slot = view, owner
+            return {"x": torch.ones(3), "view": view, "owner": owner}
+
+        keys = ("TYPE_MATCH", "DICT_KEYS_MATCH", "SEQUENCE_LENGTH")
+        guards = (*keys, "DUPLICATE_INPUT", "ORDERED_DICT_ORDER_MATCH")
+        valid = inputs()
+        check = self._roundtrip_checks(guards, fn, valid)
+        check(inputs(), True)
+        scope = self._saved_scope
+        saved, view = scope["owner"], scope["view"]
+        self.assertIs(gc.get_referents(view)[0], saved)
+        self.assertEqual((type(view), [*view]), (type(valid["view"]), [*valid["view"]]))
+        if preserve:
+            self.assertIs(saved.tag, view)
+            self.assertIs(saved.slot, saved)
+        owner = valid["owner"]
+        check({**valid, "owner": kind(dict.items(owner))}, False)
+        if not empty:
+            self.assertEqual(list(dict.keys(saved)), ["a", "b"])
+            if preserve:
+                self.assertEqual(saved["b"], ["saved"])
+            else:
+                self.assertIsInstance(saved["b"], _Missing)
+            owner.move_to_end("b")
+            check(valid, view_cls is dict or not walk)
+            owner["c"] = owner.pop("b")
+            check(valid, False)
 
     def test_dict_keys_serialization(self):
         d = {1: 2, 3: 4}
