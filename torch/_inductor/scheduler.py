@@ -5389,7 +5389,7 @@ class FusedSchedulerNode(BaseSchedulerNode):
 
 
 class FusedMixOrderReductions(FusedSchedulerNode):
-    """Fused node for two reductions with different iteration orders (inner + outer)."""
+    """Fused node for a row reduction (node1) and an outer reduction (node2)."""
 
     def __init__(
         self,
@@ -5536,7 +5536,10 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         other: BaseSchedulerNode,
         opposite: BaseSchedulerNode,
     ) -> bool:
-        """sub_node_can_fuse, undoing its changes to other's loops if it rejects."""
+        """sub_node_can_fuse; a row-group pair undoes its changes to other's
+        loops if it rejects."""
+        if self.row_groups == 1:
+            return self.sub_node_can_fuse(side, other, (opposite,))
         trackers = self.scheduler._loop_mutation_trackers
         tracker = _LoopMutationTracker(tuple(OrderedSet((side, other))))
         trackers.append(tracker)
