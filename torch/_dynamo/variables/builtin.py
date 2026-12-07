@@ -134,15 +134,17 @@ from .object_protocol import (
     generic_setitem,
     generic_size,
     generic_str,
+    guarded_type_name,
     maybe_get_python_type,
     mro_attr_source,
     mro_lookup,
     object_generic_setattr,
     Py_TPFLAGS_HEAPTYPE,
+    pyanydict_checkexact,
     pyanyset_check,
     pyanyset_checkexact,
     pycallable_check,
-    pydict_checkexact,
+    pyfrozendict_checkexact,
     pyiter_check,
     pylong_as_ssize_t,
     pylong_from_base,
@@ -3751,12 +3753,14 @@ class DictBuiltinVariable(TypeVariable):
         no_keywords(tx, "dict.fromkeys", kwargs)
         check_positional(tx, "fromkeys", len(args), 1, 2)
         # Mirrors the stored-hash fast path in CPython's _PyDict_FromKeys.
-        if pydict_checkexact(args[0]) or pyanyset_checkexact(args[0]):
+        if pyanydict_checkexact(args[0]) or pyanyset_checkexact(args[0]):
             if isinstance(args[0], ConstDictVariable):
                 args[0].install_dict_order_guard(tx)
-                keys = args[0].materialize_keys()
-            else:
-                keys = args[0].fromkeys_keys(tx)
+            keys = (
+                args[0].fromkeys_keys(tx)
+                if pyanyset_checkexact(args[0])
+                else args[0].materialize_keys()
+            )
             value = args[1] if len(args) == 2 else ConstantVariable.create(None)
             result = ConstDictVariable({}, mutation_type=ValueMutationNew())
             result.items = dict.fromkeys(keys, value)
@@ -3805,6 +3809,7 @@ class DictBuiltinVariable(TypeVariable):
                     resolved_fn, self
                 )
                 return wrapper.call_function(tx, args, kwargs)
+
             if not issubclass(args[0].python_type(), resolved_fn.__objclass__):
                 raise_type_error(
                     tx,
@@ -3866,6 +3871,69 @@ class DictBuiltinVariable(TypeVariable):
             [user_cls, *args],
             {},
         )
+
+
+class FrozenDictBuiltinVariable(TypeVariable):
+    if torch._has_frozendict:
+        _fn = torch._frozendict
+
+    def call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> "variables.FrozenDictVariable":
+        check_positional(tx, "frozendict", len(args), 0, 1)
+        if len(args) == 1 and pyfrozendict_checkexact(args[0]) and not kwargs:
+            return args[0]
+        storage = ConstDictVariable({}, mutation_type=ValueMutationNew())
+        storage.dict_update(tx, args, kwargs, container_name="frozendict")
+        return variables.FrozenDictVariable.create(storage)
+
+    def call_method(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: str,
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        if name == "__class_getitem__":
+            no_keywords(tx, "frozendict.__class_getitem__", kwargs)
+            check_positional(tx, name, len(args), 1, 1)
+            # Bypass builtin classification for typing semantics.  # noqa: RVT001
+            return variables.TypingVariable(self._fn).mp_subscript_impl(tx, args[0])
+        if name == "__new__":
+            if not args:
+                raise_type_error(tx, "frozendict.__new__(): not enough arguments")
+            receiver_type = args[0].python_type()
+            if not issubclass(receiver_type, type):
+                source = TypeSource(args[0].source) if args[0].source else None
+                name = guarded_type_name(tx, receiver_type, source)
+                raise_type_error(
+                    tx,
+                    f"frozendict.__new__(X): X is not a type object ({name})",
+                )
+            cls = args[0].as_python_constant()
+            if not issubclass(cls, self._fn):
+                name = guarded_type_name(tx, cls, args[0].source)
+                raise_type_error(
+                    tx,
+                    f"frozendict.__new__({name}): {name} is not a subtype of frozendict",
+                )
+            if cls is not self._fn:
+                unimplemented(
+                    gb_type="frozendict subclass allocation",
+                    context="frozendict.__new__",
+                    explanation="Dynamo does not yet support allocating frozendict subclasses.",
+                    hints=[*graph_break_hints.SUPPORTABLE],
+                )
+            result = self.call_function(tx, args[1:], kwargs)
+            return variables.FrozenDictVariable.create(result.storage)
+        if name == "fromkeys":
+            return variables.FrozenDictVariable.frozen_deferred_operator(
+                self, tx, args, kwargs
+            )
+        return super().call_method(tx, name, args, kwargs)
 
 
 class IterBuiltinVariable(BuiltinVariable):
@@ -4104,8 +4172,15 @@ class ListBuiltinVariable(TypeVariable):
                     install_guard(
                         obj.source.make_guard(GuardBuilder.MAPPING_KEYS_CHECK)
                     )
+                # Frozendict keys and length are guarded through its items snapshot.
                 elif (
-                    not isinstance(obj, variables.UnspecializedNNModuleVariable)
+                    not isinstance(
+                        obj,
+                        (
+                            variables.UnspecializedNNModuleVariable,
+                            variables.FrozenDictVariable,
+                        ),
+                    )
                     # len() raises on 0-d tensors.
                     and not (isinstance(obj, TensorVariable) and obj.ndim == 0)
                     and (
@@ -4552,6 +4627,8 @@ class FrozenSetBuiltinVariable(TypeVariable):
                 ),
             )
             items = list(args[0].materialize_keys())
+        elif pyfrozendict_checkexact(args[0]):
+            items = list(args[0].materialize_keys())
         elif isinstance(
             args[0],
             (
@@ -4565,13 +4642,11 @@ class FrozenSetBuiltinVariable(TypeVariable):
         else:
             items = unpack_iterable(tx, args[0])
         result = FrozensetVariable(items, mutation_type=ValueMutationNew())
-        if (
-            isinstance(args[0], variables.ConstDictVariable)
-            and pydict_checkexact(args[0])
-            and len(result.items) == len(items)
-        ):
+        if pyanydict_checkexact(args[0]) and len(result.items) == len(items):
             result.dict_seed_size = len(items)
-            if not tx.output.side_effects.is_modified(args[0]):
+            if pyfrozendict_checkexact(
+                args[0]
+            ) or not tx.output.side_effects.is_modified(args[0]):
                 result.seed_mapping = args[0]
         elif pyanyset_check(args[0]):
             result.record_set_copy(tx, args[0])

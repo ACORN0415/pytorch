@@ -23,7 +23,7 @@ import types
 import typing
 import xml.parsers.expat  # noqa: F401  # imported for the _LIBRARY_NAMES rows
 import zipfile
-from unittest import mock
+from unittest import mock, skipUnless
 
 import torch
 import torch._dynamo._capture_patches as capture_patches
@@ -356,6 +356,46 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertTrue(loaded.guard_check(x))
         self.assertEqual(loaded(x), _user_op(x))
 
+    @skipUnless(torch._has_frozendict, "requires builtins.frozendict")
+    def test_frozen_nested_input_key_package_roundtrip(self):
+        def fn(x, mapping):
+            return x + next(iter(mapping))[0][0]
+
+        x = torch.ones(1)
+        key = ((1, 2),)
+        other = (*key,)
+        self.assertIsNot(key, other)
+        compiled = _aot_compile(fn, x, builtins.frozendict([(key, None)]))
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        for entry in (compiled, loaded):
+            mapping = builtins.frozendict([(other, None)])
+            self.assertTrue(entry.guard_check(x, mapping))
+            self.assertEqual(entry(x, mapping), fn(x, mapping))
+            changed = builtins.frozendict([(((2, 1),), None)])
+            self.assertFalse(entry.guard_check(x, changed))
+
+    @skipUnless(torch._has_frozendict, "requires builtins.frozendict")
+    def test_frozen_keys_view_package_roundtrip(self):
+        def fn(x, view, owner):
+            first = next(iter(view))
+            return x + owner[first], view.mapping[first] is owner[first]
+
+        x = torch.ones(2)
+        owner = builtins.frozendict({1: x + 2, 3: x + 4})
+        view = owner.keys()
+        compiled = _aot_compile(fn, x, view, owner)
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        for entry in (compiled, loaded):
+            self.assertTrue(entry.guard_check(x, view, owner))
+            self.assertEqual(entry(x, view, owner), fn(x, view, owner))
+            reordered = builtins.frozendict(reversed(owner.items()))
+            self.assertFalse(entry.guard_check(x, reordered.keys(), reordered))
+            self.assertFalse(entry.guard_check(x, dict(owner).keys(), owner))
+            other = builtins.frozendict({1: x.clone(), 3: owner[3]})
+            self.assertFalse(entry.guard_check(x, view, other))
+
     def test_constant_mro_reload_restores_only_generated_names(self):
         x = torch.ones(1)
         compiled = _aot_compile(_constant_mro_length, x)
@@ -639,6 +679,23 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                     self.assertEqual(compiled(x, obj, obj), x + 2)
             self.assertFalse(os.path.exists(artifact))
             self.assertFalse(os.path.exists(cache))
+
+    @skipUnless(torch._has_frozendict, "requires builtins.frozendict")
+    @torch._dynamo.config.patch(caching_precompile=False)
+    def test_frozen_method_receiver_package(self):
+        def fn(x, left, right):
+            mapping = builtins.frozendict(((left.get, 1), (right.get, 2)))
+            return x + len(mapping)
+
+        x = torch.ones(1)
+        args = (x, collections.Counter(), collections.Counter())
+        compiled = _aot_compile(fn, *args, guard_filter_fn=lambda gs: [True] * len(gs))
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        left, right = collections.Counter(), collections.Counter()
+        self.assertEqual(loaded(x, left, right), fn(x, left, right))
+        self.assertTrue(loaded.guard_check(x, left, right))
+        self.assertFalse(loaded.guard_check(x, left, left))
 
     @torch._dynamo.config.patch(caching_precompile=False)
     @parametrize("alias_pair", [False, True])

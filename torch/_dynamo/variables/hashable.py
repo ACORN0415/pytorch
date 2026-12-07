@@ -671,10 +671,34 @@ class HashableTracker:
             and vt.python_type() is frozenset
         ):
             if tuple_storage:
-                children = cast(variables.TupleVariable, vt).items
-                if _pure_tuples is None:
-                    _pure_tuples = {}
-                items = [self._tuple_child(item, _pure_tuples) for item in children]
+                tup = cast(variables.TupleVariable, vt)
+                if sys.version_info >= (3, 14) and tup.source is not None:
+                    # Each nested exact tuple checks its own children. Expanding lazy tuple
+                    # subtrees here would defeat sharing before the key tracker sees them.
+                    tup.check_hash_cache(
+                        [
+                            item
+                            for item in tup.items
+                            if not (
+                                isinstance(item, variables.LazyVariableTracker)
+                                and not item.is_realized()
+                                and item.peek_type() is tuple
+                            )
+                        ]
+                    )
+                items = tup.cached_key_items
+                if items is None:
+                    if _pure_tuples is None:
+                        _pure_tuples = {}
+                    items = [
+                        self._tuple_child(item, _pure_tuples) for item in tup.items
+                    ]
+                    if (
+                        sys.version_info >= (3, 14)
+                        and tup.source is None
+                        and type(tup) is variables.TupleVariable
+                    ):
+                        tup.cached_key_items = items
                 if kind is tuple and all(
                     item._literal_value is not None for item in items
                 ):
@@ -715,6 +739,12 @@ class HashableTracker:
             self.has_custom_equality = True
         self._hash, self._hash_is_identity = generic_hash_impl(tx, vt)
 
+    def is_guarded_literal_tuple(self) -> bool:
+        # A lazy dictionary key can carry a literal hash before its children are guarded.
+        return (
+            self._literal_value is not None and type(self.vt) is variables.TupleVariable
+        )
+
     @staticmethod
     def _tuple_child(
         item: VariableTracker, memo: dict[int, tuple[object, "HashableTracker"]]
@@ -744,7 +774,7 @@ class HashableTracker:
                     install_guard(source.make_guard(guard))
                     return key
         key = HashableTracker(item, _pure_tuples=memo)
-        if key._literal_value is not None and type(key.vt) is variables.TupleVariable:
+        if key.is_guarded_literal_tuple():
             memo[id(token)] = (token, key)
         return key
 
