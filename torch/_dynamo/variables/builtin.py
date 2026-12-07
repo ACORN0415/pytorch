@@ -50,7 +50,7 @@ from .. import graph_break_hints, polyfills, variables
 from ..exc import (
     handle_observed_exception,
     ObservedAttributeError,
-    ObservedTypeError,
+    ObservedException,
     ObservedUserStopIteration,
     raise_observed_exception,
     raise_type_error,
@@ -2594,18 +2594,20 @@ class BuiltinVariable(TypeVariable):
         if type_implements_sq_length(obj_type) or type_implements_mp_length(obj_type):
             try:
                 return generic_size(tx, obj)
-            except ObservedTypeError:
-                # CPython clears the TypeError and falls back to __length_hint__.
-                # ObservedTypeError is only produced for TypeError itself, not for
-                # subclasses; those are rare enough to revisit if they show up.
+            except ObservedException:
+                error = tx.exn_vt_stack.get_raised_exception()
+                if not issubclass(error.python_type(), TypeError):
+                    raise
                 handle_observed_exception(tx)
 
         if getattr(obj_type, "__length_hint__", None) is None:
             return default
         try:
             hint = obj.call_method(tx, "__length_hint__", [], {})
-        except ObservedTypeError:
-            # Ditto: a TypeError from __length_hint__ selects the default.
+        except ObservedException:
+            error = tx.exn_vt_stack.get_raised_exception()
+            if not issubclass(error.python_type(), TypeError):
+                raise
             handle_observed_exception(tx)
             return default
 
@@ -2884,7 +2886,7 @@ class BuiltinVariable(TypeVariable):
     def call_super(
         self, tx: "InstructionTranslatorBase", a: VariableTracker, b: VariableTracker
     ) -> VariableTracker:
-        return variables.SuperVariable.create(a, b)
+        return variables.SuperVariable.create(tx, a, b)
 
     def call_classmethod(
         self, tx: "InstructionTranslatorBase", func: VariableTracker
@@ -3724,7 +3726,7 @@ class DictBuiltinVariable(TypeVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        return DictBuiltinVariable.call_custom_dict(tx, dict, *args, **kwargs)
+        return DictBuiltinVariable.construct_dict(tx, *args, **kwargs)
 
     def fromkeys(
         self,
@@ -3803,19 +3805,15 @@ class DictBuiltinVariable(TypeVariable):
         return super().call_method(tx, name, args, kwargs)
 
     @staticmethod
-    def call_custom_dict(
+    def construct_dict(
         tx: "InstructionTranslatorBase",
-        user_cls: type,
         /,
         *args: VariableTracker,
         **kwargs: VariableTracker,
-    ) -> VariableTracker:
-        args_list = list(args)
-        return tx.inline_user_function_return(
-            VariableTracker.build(tx, polyfills.construct_dict),
-            [VariableTracker.build(tx, user_cls), *args_list],
-            kwargs,
-        )
+    ) -> ConstDictVariable:
+        result = ConstDictVariable({}, mutation_type=ValueMutationNew())
+        result.tp_init_impl(tx, list(args), kwargs)
+        return result
 
     @staticmethod
     def call_custom_dict_fromkeys(
