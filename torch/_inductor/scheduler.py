@@ -893,16 +893,18 @@ class MixOrderReduction:
         if node1.has_strict_reduction() or node2.has_strict_reduction():
             return None
 
-        # check for mix reduction orders, else for row groups
-        mixed = cls.has_mix_reduction_orders(node1, node2)
-        if not (mixed or cls.row_groups_enabled(device)):
-            return None
-
         # Mix-order reductions are sibling reductions, except that outer
         # reductions over row groups may read row-side tiles.
         dependent = bool(node1.ancestors & node2.get_operation_names()) or bool(
             node2.ancestors & node1.get_operation_names()
         )
+        if dependent and not cls.row_groups_enabled(device):
+            return None
+
+        # check for mix reduction orders, else for row groups
+        mixed = cls.has_mix_reduction_orders(node1, node2)
+        if not (mixed or cls.row_groups_enabled(device)):
+            return None
         if dependent and mixed:
             return None
 
