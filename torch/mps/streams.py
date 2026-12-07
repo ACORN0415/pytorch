@@ -47,6 +47,14 @@ class Stream(torch._C._MPSStreamBase):
         r"""Wait for all the kernels in this stream to complete."""
         super().synchronize()
 
+    def commit(self) -> None:
+        r"""Submit the kernels encoded on this stream to the GPU without waiting.
+
+        Unlike :meth:`synchronize`, this returns once the kernels are submitted,
+        so errors from them are raised by a later synchronization.
+        """
+        super().commit()
+
     def query(self) -> bool:
         r"""Check if all the work submitted has been completed.
 

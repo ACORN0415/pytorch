@@ -265,6 +265,16 @@ bool MPSStream::query() {
   return done;
 }
 
+void MPSStream::commitAsync() {
+  dispatch_sync_with_rethrow(_serialQueue, ^() {
+    @autoreleasepool {
+      if (_commandBuffer) {
+        synchronize(SyncType::COMMIT);
+      }
+    }
+  });
+}
+
 bool MPSStream::encodeQuerySignalIfNeeded() {
   // `_hasWorkSinceQuerySignal` is set wherever work is encoded (see
   // `markWorkEncoded`). So if it is false, no new work has been enqueued.

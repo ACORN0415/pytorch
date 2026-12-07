@@ -109,6 +109,9 @@ class TORCH_API MPSStream {
 
   bool query();
 
+  // Commits encoded work without waiting for it.
+  void commitAsync();
+
   // If work was encoded since the last query signal, encodes a new one and
   // returns true, and the caller must commit it. Otherwise, the query signal is
   // not encoded and returns false, and the caller does not need to commit.
