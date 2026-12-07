@@ -146,19 +146,28 @@ class TestMoECheckpointRouting(TestCase):
                 route,
             )
 
+    def test_out_of_range_ids_cpu(self, device):
+        if device != "cpu":
+            self.skipTest("CUDA reports out-of-range ids with a device-side assert")
+        ids = torch.tensor([[0, 9]], dtype=torch.int32)
+        with self.assertRaisesRegex(RuntimeError, "out of range"):
+            checkpoint_route(ids, 8)
+
     def test_opcheck(self, device):
         ids = _router_ids(300, 16, 2, device=device)
         route = checkpoint_route(ids, 16, window_tokens=64)
         expert_output = torch.randn(ids.numel(), 32, device=device)
         probs = torch.rand(300, 2, device=device)
-        torch.library.opcheck(torch.ops._moe.checkpoint_route, (ids, 16, 64))
+        torch.library.opcheck(
+            torch.ops.aten._moe_checkpoint_route.default, (ids, 16, 64)
+        )
         for expert_order in (True, False):
             torch.library.opcheck(
-                torch.ops._moe.checkpoint_permute,
+                torch.ops.aten._moe_checkpoint_permute.default,
                 (ids, route.offsets, route.checkpoints, 64, expert_order),
             )
         torch.library.opcheck(
-            torch.ops._moe.checkpoint_combine,
+            torch.ops.aten._moe_checkpoint_combine.default,
             (expert_output, ids, probs, route.offsets, route.checkpoints, 64),
         )
 
