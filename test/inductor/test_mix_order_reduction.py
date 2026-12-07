@@ -2199,7 +2199,6 @@ class MixOrderReductionRowGroupsTest(TestBase):
             ("groups_div_6", 2),
             ("batch_dim", 1),
             ("shared", 2),  # a shared [F] scale, with one or two loop steps
-            ("off", 0),  # triton.mix_order_reduction_hoist_row_invariants
         ),
     )
     def test_row_groups_load_in_row_loop(self, case, hoisted):
@@ -2228,16 +2227,14 @@ class MixOrderReductionRowGroupsTest(TestBase):
             t = dy * x
             return dy * w - x * (t * w).sum(-1, keepdim=True), t.sum((0, 1))
 
-        options = {"triton.mix_order_reduction_hoist_row_invariants": case != "off"}
-        if case == "shared":
-            options["triton.mix_order_reduction_split_size"] = 8
-        with inductor_config.patch(options):
+        split = 8 if case == "shared" else None
+        with inductor_config.patch({"triton.mix_order_reduction_split_size": split}):
             (kernel,) = self.check_row_groups(f, (x, w, s, dy), 1)
         self.assertIn(f"'mix_order_row_groups': {G}", kernel)
         before = kernel.split("for _ in tl.range(")[0]
         self.assertEqual(before.count("tl.load("), hoisted)
-        # and the group index, unless off
-        self.assertEqual(f"broadcast_to((xoffset % {G})" in before, case != "off")
+        # and the group index
+        self.assertIn(f"broadcast_to((xoffset % {G})", before)
 
     @parametrize("access", ("mutated", "inplace"))
     def test_row_groups_load_of_mutated_buffer(self, access):

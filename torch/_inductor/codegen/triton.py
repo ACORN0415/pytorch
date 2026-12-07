@@ -5141,10 +5141,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         its row loop: only row-group kernels (it slowed some LayerNorm backward
         shapes without row groups) within the tile bound, which autotuning keeps
         to (``mix_order_max_xblock``)."""
-        if (
-            self.mix_order_row_groups == 1
-            or not config.triton.mix_order_reduction_hoist_row_invariants
-        ):
+        if self.mix_order_row_groups == 1:
             return False
         return self._mix_order_row_loop_xblock() <= self._mix_order_hoist_max_xblock()
 
