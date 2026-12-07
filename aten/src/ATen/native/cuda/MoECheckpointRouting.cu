@@ -232,7 +232,7 @@ __global__ void permute_kernel(
   }
 }
 
-template <typename scalar_t, typename index_t>
+template <typename scalar_t, typename index_t, bool overlap_tokens>
 __global__ void combine_kernel(
     const scalar_t* __restrict__ source,
     const index_t* __restrict__ ids,
@@ -255,12 +255,40 @@ __global__ void combine_kernel(
       ids, checkpoints, ends, tokens * top_k, experts, window_routes, first_token * top_k, tile_routes, base,
       warp_base, rows);
   const auto tile_tokens = std::min<int64_t>(kCombineTileTokens, tokens - first_token);
+  if constexpr (overlap_tokens) {
+    if (tile_tokens == kCombineTileTokens) {
+    // Few blocks (decode): keep one accumulator per token so the tile's loads
+    // overlap. With many blocks the extra registers cost more than they hide.
+    for (int64_t c = blockIdx.y * static_cast<int64_t>(blockDim.x) + threadIdx.x; c < hidden;
+         c += static_cast<int64_t>(gridDim.y) * blockDim.x) {
+      float acc[kCombineTileTokens] = {};
+      for (int i = 0; i < top_k; ++i) {
+        float value[kCombineTileTokens];
+#pragma unroll
+        for (int t = 0; t < kCombineTileTokens; ++t) {
+          value[t] = static_cast<float>(source[static_cast<int64_t>(rows[t * top_k + i]) * source_stride + c]);
+        }
+#pragma unroll
+        for (int t = 0; t < kCombineTileTokens; ++t) {
+          acc[t] = fmaf(value[t], probs[(first_token + t) * top_k + i], acc[t]);
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < kCombineTileTokens; ++t) {
+        output[(first_token + t) * hidden + c] = static_cast<scalar_t>(acc[t]);
+      }
+    }
+    return;
+    }
+  }
   for (int t = 0; t < tile_tokens; ++t) {
     const auto token = first_token + t;
     for (int64_t c = blockIdx.y * static_cast<int64_t>(blockDim.x) + threadIdx.x; c < hidden;
          c += static_cast<int64_t>(gridDim.y) * blockDim.x) {
       float acc = 0.0f;
       // Slot order and fused multiply-adds define the rounding of the result.
+      // Unrolling lets the row loads issue before the dependent fmaf chain.
+#pragma unroll 8
       for (int i = 0; i < top_k; ++i) {
         const auto row = static_cast<int64_t>(rows[t * top_k + i]);
         acc = fmaf(static_cast<float>(source[row * source_stride + c]), probs[token * top_k + i], acc);
@@ -316,8 +344,12 @@ Tensor _moe_checkpoint_permute_cuda(
   const c10::cuda::CUDAGuard guard(expert_ids.device());
   const auto ids = expert_ids.contiguous();
   const auto top_k = ids.size(1);
+  // Largest tile that still gives about 4 blocks per SM; larger tiles recount
+  // less of the window prefix, smaller ones fill the GPU.
+  const int64_t target_blocks = 4 * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
   int64_t tile_tokens = 1;
-  while (tile_tokens * 2 * top_k <= kMaxTileRoutes && tile_tokens * 2 <= window_tokens) {
+  while (tile_tokens * 2 * top_k <= kMaxTileRoutes && tile_tokens * 2 <= window_tokens &&
+         (tile_tokens < 8 || ids.size(0) / (tile_tokens * 2) >= target_blocks)) {
     tile_tokens *= 2;
   }
   const auto tile_routes = static_cast<int32_t>(tile_tokens * top_k);
@@ -368,7 +400,11 @@ Tensor _moe_checkpoint_combine_cuda(
   const dim3 grid(static_cast<unsigned>(token_tiles), static_cast<unsigned>(column_blocks));
   AT_DISPATCH_FLOATING_TYPES_AND2(kHalf, kBFloat16, expert_output.scalar_type(), "_moe_checkpoint_combine_cuda", [&] {
     AT_DISPATCH_INDEX_TYPES(ids.scalar_type(), "_moe_checkpoint_combine_cuda", [&] {
-      combine_kernel<scalar_t, index_t><<<grid, kCombineThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
+      // Separate instantiations keep the decode path's registers out of the
+      // bandwidth-bound kernel.
+      auto kernel = token_tiles < target_blocks ? combine_kernel<scalar_t, index_t, true>
+                                                : combine_kernel<scalar_t, index_t, false>;
+      kernel<<<grid, kCombineThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
           expert_output.const_data_ptr<scalar_t>(),
           ids.const_data_ptr<index_t>(),
           checkpoints.const_data_ptr<uint16_t>(),
