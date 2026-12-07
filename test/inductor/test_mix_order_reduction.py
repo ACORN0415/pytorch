@@ -2,6 +2,7 @@
 
 import contextlib
 import functools
+import itertools
 import re
 import unittest
 from unittest import mock
@@ -2295,23 +2296,23 @@ class MixOrderReductionRowGroupsTest(TestBase):
             self.assertEqual(found is not None, xblock == 2)
 
     def test_row_groups_configs_keep_max_xblock(self):
-        # Generated configs keep to mix_order_max_xblock without reading it: it is
-        # recorded only for rows over 512 elements, as 4096 at split size 64
-        # (XBLOCK 2), and XBLOCK 8 and 16 are added only for rows of at most 256.
+        # Generated configs keep to mix_order_max_xblock without reading it: a
+        # kernel records it only if its default XBLOCK (the first config's) is
+        # within it, and XBLOCK 8 and 16 are added only for rows of at most 256.
         heuristic = get_codegen_heuristic("reduction", GPU_TYPE)
-
-        def xblocks(rnumel, rsplit_size, **meta):
-            meta.update(RSPLIT_SIZE=rsplit_size, mix_order_row_groups=4)
+        meta = {"mix_order_row_groups": 4, "max_autotune": True}
+        for rnumel, split in itertools.product(
+            (128, 256, 1024, 4096, 8192), (16, 64, 128)
+        ):
             configs = heuristic.apply_rsplit_size(
                 [Config({"XBLOCK": 1, "R0_BLOCK": rnumel}, num_warps=8)],
                 size_hints={"x": 1 << 17, "r0_": rnumel},
-                inductor_meta=meta,
+                inductor_meta={**meta, "RSPLIT_SIZE": split},
             )
-            return sorted(c.kwargs["XBLOCK"] for c in configs)
-
-        self.assertEqual(xblocks(128, 128), [4, 8, 16])
-        self.assertEqual(xblocks(4096, 64), [2])
-        self.assertEqual(xblocks(4096, 64, max_autotune=True), [2, 2])
+            xblocks = [c.kwargs["XBLOCK"] for c in configs]
+            bound = MixOrderReduction.HOIST_MAX_TILE // rnumel
+            if xblocks[0] <= bound:
+                self.assertLessEqual(max(xblocks), bound, (rnumel, split))
 
     @parametrize(
         "shape, split",
