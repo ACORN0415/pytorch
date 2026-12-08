@@ -35,8 +35,10 @@ C10_DIAGNOSTIC_PUSH_AND_IGNORED_IF_DEFINED("-Wunused-but-set-variable")
 #include <cutlass/epilogue/collective/collective_builder.hpp>
 #include <cutlass/epilogue/threadblock/fusion/visitors.hpp>
 #include <cutlass/gemm/collective/collective_builder.hpp>
+#include <cutlass/gemm/device/gemm_grouped.h>
 #include <cutlass/gemm/device/gemm_universal.h>
 #include <cutlass/gemm/device/gemm_universal_adapter.h>
+#include <cutlass/gemm/kernel/default_gemm_grouped.h>
 #include <cutlass/gemm/kernel/default_gemm_universal_with_visitor.h>
 
 #include <cute/atom/mma_atom.hpp>
@@ -314,6 +316,165 @@ void bf16bf16_grouped_gemm_impl_sm90_sm100(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// The 2.x mainloop loads its first tiles before it checks K, so a group with
+// K == 0 would read past the end of its operands. Such a group gets no tiles;
+// the caller zero-fills the output instead.
+__global__ void skip_groups_without_k(cutlass::gemm::GemmCoord* problem_sizes) {
+  if (problem_sizes[threadIdx.x].k() == 0) {
+    problem_sizes[threadIdx.x].m() = 0;
+  }
+}
+
+// SM8x has no TMA, so this uses the CUTLASS 2.x grouped GEMM, which schedules
+// the tiles of all groups on the device from one launch.
+template <bool a_row_major, bool b_row_major>
+void bf16bf16_grouped_gemm_impl_sm80(
+    at::Tensor mat_a, // bf16
+    at::Tensor mat_b, // bf16
+    std::optional<at::Tensor> offs,
+    at::Tensor& out) {
+  using Dtype = cutlass::bfloat16_t;
+  constexpr int Alignment = 16 / sizeof(Dtype);
+  using LayoutA = cute::conditional_t<
+      a_row_major,
+      cutlass::layout::RowMajor,
+      cutlass::layout::ColumnMajor>;
+  using LayoutB = cute::conditional_t<
+      b_row_major,
+      cutlass::layout::RowMajor,
+      cutlass::layout::ColumnMajor>;
+  using EpilogueOp = cutlass::epilogue::thread::LinearCombination<
+      Dtype,
+      Alignment,
+      float,
+      float,
+      cutlass::epilogue::thread::ScaleType::OnlyAlphaScaling>;
+  using GemmKernel = typename cutlass::gemm::kernel::DefaultGemmGrouped<
+      Dtype,
+      LayoutA,
+      cutlass::ComplexTransform::kNone,
+      Alignment,
+      Dtype,
+      LayoutB,
+      cutlass::ComplexTransform::kNone,
+      Alignment,
+      Dtype,
+      cutlass::layout::RowMajor,
+      float,
+      cutlass::arch::OpClassTensorOp,
+      cutlass::arch::Sm80,
+      cutlass::gemm::GemmShape<128, 128, 32>,
+      cutlass::gemm::GemmShape<64, 64, 32>,
+      cutlass::gemm::GemmShape<16, 8, 16>,
+      EpilogueOp,
+      cutlass::gemm::threadblock::GemmBatchedIdentityThreadblockSwizzle,
+      4,
+      cutlass::gemm::kernel::GroupScheduleMode::kDeviceOnly>::GemmKernel;
+  using Gemm = cutlass::gemm::device::GemmGrouped<GemmKernel>;
+  // prepare_grouped_gemm_data writes cute strides; this one holds only the
+  // leading dimension, which is what the 2.x kernel reads.
+  using LeadingDim = cute::Stride<int64_t, cute::Int<1>, cute::Int<0>>;
+  static_assert(sizeof(LeadingDim) == sizeof(int64_t));
+  static_assert(sizeof(cutlass::gemm::GemmCoord) == 3 * sizeof(int32_t));
+
+  int32_t M = mat_a.size(-2);
+  int32_t K = mat_a.size(-1);
+  int32_t N = mat_b.size(-1);
+  int32_t group_count;
+  if (mat_a.dim() == 2 && mat_b.dim() == 2) {
+    group_count = offs->size(0);
+    K = -1;
+  } else if (mat_a.dim() == 2) {
+    group_count = mat_b.size(0);
+    M = -1;
+  } else if (mat_b.dim() == 2) {
+    group_count = mat_a.size(0);
+    N = -1;
+  } else {
+    group_count = mat_a.size(0);
+  }
+  TORCH_CHECK(group_count < 1024, "Can't process more than 1024 groups");
+
+  const int64_t args_size = group_count *
+      (3 * sizeof(Dtype*) + 3 * sizeof(LeadingDim) +
+       sizeof(cutlass::gemm::GemmCoord));
+  auto& allocator = *c10::cuda::CUDACachingAllocator::get();
+  auto args_buf = allocator.allocate(args_size);
+  Dtype** a_ptrs = reinterpret_cast<Dtype**>(args_buf.get());
+  Dtype** b_ptrs = a_ptrs + group_count;
+  Dtype** out_ptrs = b_ptrs + group_count;
+  LeadingDim* lda = reinterpret_cast<LeadingDim*>(out_ptrs + group_count);
+  LeadingDim* ldb = lda + group_count;
+  LeadingDim* ldout = ldb + group_count;
+  cutlass::gemm::GemmCoord* problem_sizes =
+      reinterpret_cast<cutlass::gemm::GemmCoord*>(ldout + group_count);
+
+  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  auto make_strides = [](at::IntArrayRef strides) -> Strides {
+    Strides out;
+    std::copy(strides.begin(), strides.end(), out.begin());
+    return out;
+  };
+  at::cuda::detail::prepare_grouped_gemm_data<<<1, group_count, 0, stream>>>(
+      reinterpret_cast<Dtype*>(mat_a.data_ptr()),
+      reinterpret_cast<Dtype*>(mat_b.data_ptr()),
+      reinterpret_cast<Dtype*>(out.data_ptr()),
+      static_cast<float*>(nullptr),
+      static_cast<float*>(nullptr),
+      a_ptrs,
+      b_ptrs,
+      out_ptrs,
+      static_cast<float**>(nullptr),
+      static_cast<float**>(nullptr),
+      problem_sizes,
+      lda,
+      ldb,
+      ldout,
+      offs.has_value() ? offs->const_data_ptr<int32_t>() : nullptr,
+      M,
+      N,
+      K,
+      make_strides(mat_a.strides()),
+      make_strides(mat_b.strides()),
+      make_strides(out.strides()),
+      make_strides(mat_a.sizes()),
+      make_strides(mat_b.sizes()),
+      0,
+      0,
+      a_row_major,
+      b_row_major);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if (K < 0) {
+    out.zero_();
+    skip_groups_without_k<<<1, group_count, 0, stream>>>(problem_sizes);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+
+  typename Gemm::Arguments arguments(
+      problem_sizes,
+      group_count,
+      Gemm::sufficient(),
+      typename EpilogueOp::Params(1.0f),
+      a_ptrs,
+      b_ptrs,
+      out_ptrs,
+      out_ptrs,
+      reinterpret_cast<int64_t*>(lda),
+      reinterpret_cast<int64_t*>(ldb),
+      reinterpret_cast<int64_t*>(ldout),
+      reinterpret_cast<int64_t*>(ldout));
+  Gemm gemm;
+  TORCH_CHECK(
+      gemm.initialize(arguments, nullptr, stream) == cutlass::Status::kSuccess,
+      "cutlass cannot initialize");
+  auto status = gemm.run(stream);
+  TORCH_CHECK(
+      status == cutlass::Status::kSuccess,
+      "cutlass cannot run, error ",
+      int(status));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 template <bool a_row_major, bool b_row_major>
 void dispatch_bf16_grouped_kernel_on_tile_size(
     at::Tensor mat_a, // bf16
@@ -344,6 +505,11 @@ void dispatch_bf16_grouped_kernel_on_tile_size(
   //        (K >= 2048 && N >= 2048));
   bool small = (M <= 128 || N <= 128);
   cudaDeviceProp* properties = at::cuda::getCurrentDeviceProperties();
+  if (properties != nullptr && properties->major == 8) {
+    bf16bf16_grouped_gemm_impl_sm80<a_row_major, b_row_major>(
+        mat_a, mat_b, offs, out);
+    return;
+  }
   const bool sm10x = properties != nullptr && properties->major == 10;
   const bool sm11x = properties != nullptr && properties->major == 11;
 

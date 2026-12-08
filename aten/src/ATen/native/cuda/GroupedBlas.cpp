@@ -1143,6 +1143,40 @@ c10::ScalarType out_dtype) {
 
 enum class GroupedMMKernel { Fallback, CublasLt, Cutlass, CkTile, Ck };
 
+#ifndef USE_ROCM
+// The SM8x CUTLASS kernel reads and writes 16 bytes at a time along the
+// contiguous dimension of each operand. It is used when no group can start in
+// the middle of such a vector whatever the offsets are, and no vector runs
+// past the end of a row. Other inputs keep the per-group fallback, which
+// accepts them.
+static bool sm80_grouped_mm_supported(const Tensor& mat_a, const Tensor& mat_b) {
+#if defined(_WIN32) || !defined(CUDA_VERSION)
+  return false;
+#else
+  const auto* properties = at::cuda::getCurrentDeviceProperties();
+  if (properties == nullptr || properties->major != 8 || mat_a.numel() == 0 || mat_b.numel() == 0) {
+    return false;
+  }
+  const bool a_is_2d = mat_a.dim() == 2;
+  const bool b_is_2d = mat_b.dim() == 2;
+  const bool a_row_major = mat_a.stride(-1) == 1;
+  const bool b_row_major = mat_b.stride(-1) == 1;
+  const int64_t M = mat_a.size(-2), K = mat_a.size(-1), N = mat_b.size(-1);
+  const int64_t vector_elems = 16 / mat_a.element_size();
+  if ((a_row_major ? K : M) % vector_elems != 0 || (b_row_major ? N : K) % vector_elems != 0 || N % vector_elems != 0) {
+    return false;
+  }
+  if (a_is_2d && !b_is_2d) {
+    return a_row_major;
+  }
+  if (a_is_2d && b_is_2d) {
+    return !a_row_major && b_row_major;
+  }
+  return false;
+#endif
+}
+#endif
+
 static GroupedMMKernel select_grouped_mm_kernel(const Tensor& mat_a, const Tensor& mat_b,
 const std::optional<at::Tensor>& offs,
 std::optional<c10::ScalarType> out_dtype) {
@@ -1158,6 +1192,9 @@ std::optional<c10::ScalarType> out_dtype) {
     out_dtype.value_or(at::kBFloat16) == at::kBFloat16
   );
   if (scaled_mm_arch_allowed(/*sm90_only=*/true, /*sm100_only=*/true) && a_b_and_out_are_bf16) {
+    return GroupedMMKernel::Cutlass;
+  }
+  if (a_b_and_out_are_bf16 && sm80_grouped_mm_supported(mat_a, mat_b)) {
     return GroupedMMKernel::Cutlass;
   }
 #elif defined(USE_ROCM_CK_GEMM)
