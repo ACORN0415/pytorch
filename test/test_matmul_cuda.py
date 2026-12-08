@@ -14,13 +14,13 @@ from itertools import pairwise, product
 
 import torch
 import torch.nn.functional as F
-from torch._inductor.test_case import TestCase as InductorTestCase
-from torch._inductor.utils import run_and_get_code
 from torch.profiler import profile, ProfilerActivity, supported_activities
+
 from torch.quantization._quantized_conversions import (
     pack_int4_to_int8,
     quantized_weight_reorder_for_mixed_dtypes_linear_cutlass,
 )
+
 from torch.testing import make_tensor
 from torch.testing._internal.common_cuda import (
     _get_torch_rocm_version,
@@ -30,34 +30,34 @@ from torch.testing._internal.common_cuda import (
     IS_SM90,
     PLATFORM_SUPPORTS_BF16,
     PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM,
-    SM100OrLater,
     SM90OrLater,
+    SM100OrLater,
 )
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
     onlyCUDA,
-    onlyOn,
     preserves_device_selection,
+    onlyOn,
     skipCUDAIfNotRocm,
     skipXPU,
     tol as xtol,
     toleranceOverride,
 )
+
 from torch.testing._internal.common_utils import (
     _restore_fp32_precision,
     _snapshot_fp32_precision,
-    decorateIf,
-    getRocmVersion,
     IS_JETSON,
     IS_WINDOWS,
-    isRocmArchAnyOf,
     MI200_ARCH,
     MI300_ARCH,
     MI350_ARCH,
     NAVI3_5_ARCH,
     NAVI3_ARCH,
     NAVI_ARCH,
+    getRocmVersion,
+    isRocmArchAnyOf,
     parametrize,
     random_matrix_with_scaled_reduction_dim,
     run_tests,
@@ -65,13 +65,17 @@ from torch.testing._internal.common_utils import (
     serialTest,
     skipIfRocm,
     skipIfRocmArch,
-    TemporaryFileName,
     TEST_CUDA,
     TEST_WITH_ROCM,
     TestCase,
+    TemporaryFileName,
+    decorateIf,
 )
+
 from torch.testing._internal.inductor_utils import IS_BIG_GPU
 
+from torch._inductor.test_case import TestCase as InductorTestCase
+from torch._inductor.utils import run_and_get_code
 
 _IS_SM8X = False
 if TEST_CUDA:
@@ -81,18 +85,15 @@ if TEST_CUDA:
 if torch.get_default_dtype() is not torch.float32:
     raise AssertionError("default dtype should be float32")
 
-
 def xfailIfSM100OrLaterNonRTXAndCondition(condition_fn):
     """
     Conditionally xfail tests on SM100+ datacenter SKUs based on a condition function.
     The condition function receives the test parameters dict and returns True to xfail.
     """
-    computeCapabilityCheck = (
-        SM100OrLater and torch.cuda.get_device_capability()[0] != 12
-    )
+    computeCapabilityCheck = SM100OrLater and torch.cuda.get_device_capability()[0] != 12
     return decorateIf(
         unittest.expectedFailure,
-        lambda params: computeCapabilityCheck and condition_fn(params),
+        lambda params: computeCapabilityCheck and condition_fn(params)
     )
 
 
@@ -178,22 +179,24 @@ def _tf32_rounding_outputs(a, identity):
         "addmm": torch.addmm(bias, a, identity),
         "linear": F.linear(a, identity, torch.zeros(size, device=a.device)),
         "bmm": torch.bmm(batch_a, batch_identity).squeeze(0),
-        "bmm_expanded": torch.bmm(expanded_batch_a, expanded_batch_identity),
-        "baddbmm": torch.baddbmm(batch_bias, batch_a, batch_identity).squeeze(0),
+        "bmm_expanded": torch.bmm(
+            expanded_batch_a, expanded_batch_identity
+        ),
+        "baddbmm": torch.baddbmm(
+            batch_bias, batch_a, batch_identity
+        ).squeeze(0),
     }
 
 
 def _float32_matrix_from_bits(bits, device):
     signed_bits = bits if bits < 2**31 else bits - 2**32
-    return torch.tensor([[signed_bits]], dtype=torch.int32, device=device).view(
-        torch.float32
-    )
+    return torch.tensor(
+        [[signed_bits]], dtype=torch.int32, device=device
+    ).view(torch.float32)
 
 
 class TestMatmulCuda(InductorTestCase):
-    setUpClass = classmethod(
-        preserves_device_selection(InductorTestCase.setUpClass.__func__)
-    )
+    setUpClass = classmethod(preserves_device_selection(InductorTestCase.setUpClass.__func__))
 
     @preserves_device_selection
     def setUp(self):
@@ -389,12 +392,8 @@ class TestMatmulCuda(InductorTestCase):
             b.requires_grad_()
             grad_output = torch.randn(65, 33, device=device)
             grad_a, grad_b = torch.autograd.grad(torch.mm(a, b), (a, b), grad_output)
-            reference_a = torch.mm(
-                grad_output.double(), b.detach().double().t()
-            ).float()
-            reference_b = torch.mm(
-                a.detach().double().t(), grad_output.double()
-            ).float()
+            reference_a = torch.mm(grad_output.double(), b.detach().double().t()).float()
+            reference_b = torch.mm(a.detach().double().t(), grad_output.double()).float()
             self.assertEqual(grad_a, reference_a, atol=1e-4, rtol=1e-4)
             self.assertEqual(grad_b, reference_b, atol=1e-4, rtol=1e-4)
 
@@ -549,7 +548,9 @@ class TestMatmulCuda(InductorTestCase):
 
             # A NaN whose payload is entirely in the discarded low 13 bits
             # must remain a NaN instead of being rounded into infinity.
-            nan_output = torch.mm(_float32_matrix_from_bits(0x7F800001, device), one)
+            nan_output = torch.mm(
+                _float32_matrix_from_bits(0x7F800001, device), one
+            )
             self.assertTrue(torch.isnan(nan_output).item())
 
     @onlyCUDA
@@ -561,7 +562,9 @@ class TestMatmulCuda(InductorTestCase):
     )
     @serialTest()
     @_isolated_gfx942_tf32_rounding(True)
-    def test_gfx942_tf32_rounding_skips_empty_output(self, device, a_shape, b_shape):
+    def test_gfx942_tf32_rounding_skips_empty_output(
+        self, device, a_shape, b_shape
+    ):
         a = torch.empty(a_shape, device=device)
         b = torch.empty(b_shape, device=device)
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -630,10 +633,7 @@ class TestMatmulCuda(InductorTestCase):
                 self.assertEqual(output, a.expand_as(output), atol=1e-3, rtol=0)
 
     @unittest.skipIf(not SM90OrLater, "sm89 kernel isn't opted into carveout yet")
-    @unittest.skipIf(
-        torch.version.cuda is None or not IS_SM90,
-        "cublasSetSmCountTarget requires CUDA and sm90",
-    )
+    @unittest.skipIf(torch.version.cuda is None or not IS_SM90, "cublasSetSmCountTarget requires CUDA and sm90")
     def test_legacy_cublas_honors_sm_carveout(self, device):
         if torch.version.cuda is None or not IS_SM90:
             raise unittest.SkipTest("cublasSetSmCountTarget requires CUDA and sm90")
@@ -676,10 +676,7 @@ class TestMatmulCuda(InductorTestCase):
         self.assertEqual(no_carveout, no_carveout_again)
 
     @unittest.skipIf(not SM90OrLater, "sm89 kernel isn't opted into carveout yet")
-    @unittest.skipIf(
-        torch.version.cuda is None or not IS_SM90,
-        "cublasSetSmCountTarget requires CUDA and sm90",
-    )
+    @unittest.skipIf(torch.version.cuda is None or not IS_SM90, "cublasSetSmCountTarget requires CUDA and sm90")
     def test_sm_carveout_invalid_value_throws(self, device):
         if torch.version.cuda is None or not IS_SM90:
             raise unittest.SkipTest("cublasSetSmCountTarget requires CUDA and sm90")
@@ -735,24 +732,14 @@ class TestMatmulCuda(InductorTestCase):
         orig_bf16 = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
         orig_fp16 = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
         orig_fp16_accumulate = torch.backends.cuda.matmul.allow_fp16_accumulation
-        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (
-            reduced_precision
-        )
-        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = (
-            reduced_precision
-        )
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = reduced_precision
+        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = reduced_precision
         torch.backends.cuda.matmul.allow_fp16_accumulation = fp16_accumulate
         # Make random tensors on CPU (seed set on common_utils.py import)
         # (Not using numpy because it does not support bfloat16)
-        make_arg = partial(
-            random_matrix_with_scaled_reduction_dim, dtype=dtype, device="cpu"
-        )
+        make_arg = partial(random_matrix_with_scaled_reduction_dim, dtype=dtype, device="cpu")
 
-        bias_shape_modifier = (
-            (lambda shape: shape)
-            if bias_shape_modifier is None
-            else bias_shape_modifier
-        )
+        bias_shape_modifier = (lambda shape: shape) if bias_shape_modifier is None else bias_shape_modifier
         m_input = torch.randn(bias_shape_modifier((m, n)), dtype=dtype, device="cpu")
         m_1 = make_arg(m, k, reduction_dim=-1)
         m_2 = make_arg(k, n, reduction_dim=-2)
@@ -820,47 +807,30 @@ class TestMatmulCuda(InductorTestCase):
 
     @onlyCUDA
     # imported 'tol' as 'xtol' to avoid aliasing in code above
-    @toleranceOverride(
-        {
-            torch.float16: xtol(atol=1e-4, rtol=1e-4),
-            torch.bfloat16: xtol(atol=1e-4, rtol=1e-4),
-            torch.float32: xtol(atol=1e-4, rtol=1e-4),
-        }
-    )
+    @toleranceOverride({torch.float16: xtol(atol=1e-4, rtol=1e-4),
+                        torch.bfloat16: xtol(atol=1e-4, rtol=1e-4),
+                        torch.float32: xtol(atol=1e-4, rtol=1e-4)})
     @dtypes(torch.float16, torch.bfloat16, torch.float32)
     @parametrize("size", [100, 1000, 10000])
     @parametrize("backend", ["cublas", "cublaslt"])
     def test_cublas_addmm(self, size: int, dtype: torch.dtype, backend):
         with blas_library_context(backend):
-            if (
-                TEST_WITH_ROCM
-                and backend == "cublas"
-                and isRocmArchAnyOf(NAVI_ARCH)
-                and getRocmVersion() < (6, 4)
-                and dtype == torch.float16
-                and size >= 10000
-            ):
-                self.skipTest(
-                    f"failed on Navi for ROCm6.3 due to hipblas backend, dtype={dtype} and size={size}"
-                )
+            if (TEST_WITH_ROCM and backend == "cublas" and isRocmArchAnyOf(NAVI_ARCH) and
+                    getRocmVersion() < (6, 4) and dtype == torch.float16 and size >= 10000):
+                self.skipTest(f"failed on Navi for ROCm6.3 due to hipblas backend, dtype={dtype} and size={size}")
             self.cublas_addmm(size, dtype, False)
 
     @onlyCUDA
     # imported 'tol' as 'xtol' to avoid aliasing in code above
-    @toleranceOverride(
-        {
-            torch.float16: xtol(atol=2e-3, rtol=2e-3),
-            torch.bfloat16: xtol(atol=2e-3, rtol=2e-3),
-        }
-    )
+    @toleranceOverride({torch.float16: xtol(atol=2e-3, rtol=2e-3),
+                        torch.bfloat16: xtol(atol=2e-3, rtol=2e-3)})
     @dtypes(torch.float16, torch.bfloat16)
     @parametrize("size", [100, 1000, 10000])
     @parametrize("backend", ["cublas", "cublaslt"])
-    def test_cublas_addmm_reduced_precision(
-        self, size: int, dtype: torch.dtype, backend
-    ):
+    def test_cublas_addmm_reduced_precision(self, size: int, dtype: torch.dtype, backend):
         with blas_library_context(backend):
             self.cublas_addmm(size, dtype, True)
+
 
     @onlyCUDA
     @skipIfRocm(msg="the Split-K bias workaround is cuBLASLt-only")
@@ -869,21 +839,9 @@ class TestMatmulCuda(InductorTestCase):
     # affected, and selects pre-sm90 Split-K kernels instead. A single row is where
     # some cuBLASLt algorithms skip writing D for alpha == 0, beta == 1 and distinct
     # C and D; with alpha == 1 they still write it.
-    @parametrize(
-        "shape",
-        [
-            (16, 16, 1 << 16),
-            (8, 8, 1 << 17),
-            (64, 64, 1 << 15),
-            (2, 12, 10000),
-            (4, 5, 1 << 15),
-            (1, 5, 1 << 15),
-        ],
-    )
+    @parametrize("shape", [(16, 16, 1 << 16), (8, 8, 1 << 17), (64, 64, 1 << 15), (2, 12, 10000), (4, 5, 1 << 15), (1, 5, 1 << 15)])
     @parametrize("misaligned_bias", [False, True])
-    def test_cublaslt_bias_splitk_intermediate_rounding(
-        self, dtype, shape, misaligned_bias
-    ):
+    def test_cublaslt_bias_splitk_intermediate_rounding(self, dtype, shape, misaligned_bias):
         # https://github.com/pytorch/pytorch/pull/206908 works around a cuBLASLt behavior:
         # with Split-K algorithms, the bias epilogue rounds A @ B to the output dtype
         # before adding the bias. On cuBLASLt >= 13.6.1, which no longer does this, the
@@ -913,39 +871,28 @@ class TestMatmulCuda(InductorTestCase):
         # passes it as the C operand to an algorithm selected for an aligned C.
         offset = 1 if misaligned_bias else 0
         bias = torch.full((n + offset,), bias_val, device="cuda", dtype=dtype)[offset:]
-        with (
-            blas_library_context("cublaslt"),
-            warnings.catch_warnings(record=True) as ws,
-        ):
+        with blas_library_context("cublaslt"), warnings.catch_warnings(record=True) as ws:
             warnings.simplefilter("always")
             # Both outputs start from a sentinel, so an unwritten D cannot pass. addmm with
             # a 1-D bias and a distinct output takes the same cuBLASLt bias path as linear.
             out = torch.full((m, n), 1.0, device="cuda", dtype=dtype)
             torch.addmm(bias, x, w.t(), out=out)
             # All inputs and the result are exact in fp32, so this is the exact answer.
-            expected = torch.nn.functional.linear(
-                x.float(), w.float(), bias.float()
-            ).to(dtype)
+            expected = torch.nn.functional.linear(x.float(), w.float(), bias.float()).to(dtype)
             # mat2 is zeroed so that an overflowing fp16 A @ B cannot become 0 * inf = nan.
             out_alpha0 = torch.full_like(out, 1.0)
             torch.addmm(bias, x, torch.zeros_like(w).t(), alpha=0, out=out_alpha0)
         # A cuBLASLt launch that rejects its operands warns and falls back to cuBLAS,
         # which still produces the right values, so also require that it did not warn.
-        self.assertEqual(
-            [str(w.message) for w in ws if "gemm_and_bias error" in str(w.message)], []
-        )
+        self.assertEqual([str(w.message) for w in ws if "gemm_and_bias error" in str(w.message)], [])
         self.assertEqual(out, expected, atol=0, rtol=0)
         self.assertEqual(out_alpha0, bias.expand(m, n), atol=0, rtol=0)
 
     @onlyCUDA
     # imported 'tol' as 'xtol' to avoid aliasing in code above
-    @toleranceOverride(
-        {
-            torch.float16: xtol(atol=1e-4, rtol=1e-4),
-            torch.bfloat16: xtol(atol=1e-4, rtol=1e-4),
-            torch.float32: xtol(atol=1e-4, rtol=1e-4),
-        }
-    )
+    @toleranceOverride({torch.float16: xtol(atol=1e-4, rtol=1e-4),
+                        torch.bfloat16: xtol(atol=1e-4, rtol=1e-4),
+                        torch.float32: xtol(atol=1e-4, rtol=1e-4)})
     @dtypes(torch.bfloat16, torch.float16, torch.float32)
     @parametrize("size", [128])
     @parametrize("backend", ["cublas", "cublaslt"])
@@ -954,13 +901,10 @@ class TestMatmulCuda(InductorTestCase):
             # 2D bias
             self.cublas_addmm(size, dtype, bias_shape_modifier=lambda shape: shape)
             # 1D bias which is row-broadcast to 2D
-            self.cublas_addmm(
-                size, dtype, bias_shape_modifier=lambda shape: (1, shape[-1])
-            )
+            self.cublas_addmm(size, dtype, bias_shape_modifier=lambda shape: (1, shape[-1]))
             # 1D bias which row-broadcasts
-            self.cublas_addmm(
-                size, dtype, bias_shape_modifier=lambda shape: (shape[-1],)
-            )
+            self.cublas_addmm(size, dtype, bias_shape_modifier=lambda shape: (shape[-1],))
+
 
     @onlyCUDA
     # Fails with triton 3.7 on RDNA3/RDNA3.5 with the cublaslt backend
@@ -974,24 +918,18 @@ class TestMatmulCuda(InductorTestCase):
     @parametrize("small_size", [4, 8])
     @parametrize("size", [32768])
     @parametrize("backend", ["cublaslt", "cublas"])
-    def test_cublas_addmm_no_reduced_precision(
-        self, small_size: int, size: int, dtype: torch.dtype, backend
-    ):
+    def test_cublas_addmm_no_reduced_precision(self, small_size: int, size: int, dtype: torch.dtype, backend):
         with blas_library_context(backend):
             torch.backends.cuda.preferred_blas_library(backend)
-            orig_precision = (
-                torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
-            )
+            orig_precision = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
             torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
-            m1 = torch.full((small_size, size), 65504.0, dtype=dtype, device="cuda")
-            m2 = torch.ones((size, small_size), dtype=dtype, device="cuda")
-            m2[size // 2 :, :] = -1.0
-            b = torch.zeros((small_size,), dtype=dtype, device="cuda")
+            m1 = torch.full((small_size, size), 65504.0, dtype=dtype, device='cuda')
+            m2 = torch.ones((size, small_size), dtype=dtype, device='cuda')
+            m2[size // 2:, :] = -1.0
+            b = torch.zeros((small_size,), dtype=dtype, device='cuda')
             out = torch.addmm(b, m1, m2, beta=1.0)
             self.assertEqual(out.sum().item(), 0.0)
-            torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = (
-                orig_precision
-            )
+            torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = orig_precision
 
     @onlyCUDA
     @skipCUDAIfNotRocm
@@ -1011,11 +949,15 @@ class TestMatmulCuda(InductorTestCase):
             if batched:
                 B = 3
                 x = torch.ones(B, M, K, dtype=dtype, device="cuda")
-                w = torch.nn.Parameter(torch.ones(B, K, N, dtype=dtype, device="cuda"))
+                w = torch.nn.Parameter(
+                    torch.ones(B, K, N, dtype=dtype, device="cuda")
+                )
                 d = torch.full((B, M, N), sub_val, dtype=dtype, device="cuda")
             else:
                 x = torch.ones(M, K, dtype=dtype, device="cuda")
-                w = torch.nn.Parameter(torch.ones(K, N, dtype=dtype, device="cuda"))
+                w = torch.nn.Parameter(
+                    torch.ones(K, N, dtype=dtype, device="cuda")
+                )
                 d = torch.full((M, N), sub_val, dtype=dtype, device="cuda")
             (x @ w).backward(d)
             torch.cuda.synchronize()
@@ -1024,18 +966,12 @@ class TestMatmulCuda(InductorTestCase):
 
     @onlyCUDA
     # imported 'tol' as 'xtol' to avoid aliasing in code above
-    @toleranceOverride(
-        {
-            torch.float16: xtol(atol=1e-4, rtol=1e-4),
-            torch.bfloat16: xtol(atol=1e-4, rtol=1e-4),
-        }
-    )
+    @toleranceOverride({torch.float16: xtol(atol=1e-4, rtol=1e-4),
+                        torch.bfloat16: xtol(atol=1e-4, rtol=1e-4)})
     @dtypes(torch.float16, torch.bfloat16)
     @parametrize("size", [100, 1000, 10000])
     @parametrize("backend", ["cublas", "cublaslt"])
-    def test_cublas_addmm_reduced_precision_fp16_accumulate(
-        self, size: int, dtype: torch.dtype, backend
-    ):
+    def test_cublas_addmm_reduced_precision_fp16_accumulate(self, size: int, dtype: torch.dtype, backend):
         with blas_library_context(backend):
             self.cublas_addmm(size, dtype, False, True)
 
@@ -1043,16 +979,16 @@ class TestMatmulCuda(InductorTestCase):
     def test_cublas_and_lt_reduced_precision_fp16_accumulate(self):
         orig_fp16_accumulate = torch.backends.cuda.matmul.allow_fp16_accumulation
         torch.backends.cuda.matmul.allow_fp16_accumulation = True
-        x = torch.rand(32, 512, 512, device="cuda", dtype=torch.half)
-        w = torch.rand(512, 512, device="cuda", dtype=torch.half)
-        b = torch.rand(512, device="cuda", dtype=torch.half)
+        x = torch.rand(32, 512, 512, device='cuda', dtype=torch.half)
+        w = torch.rand(512, 512, device='cuda', dtype=torch.half)
+        b = torch.rand(512, device='cuda', dtype=torch.half)
         out = torch.nn.functional.linear(x, w, b)
         out_cpu = torch.nn.functional.linear(x.cpu(), w.cpu(), b.cpu())
         self.assertEqual(out, out_cpu, atol=5e-3, rtol=8e-3)
 
-        a = torch.rand(16, 128, 128, device="cuda", dtype=torch.half)
-        b = torch.rand(16, 128, 128, device="cuda", dtype=torch.half)
-        c = torch.rand(16, 128, 128, device="cuda", dtype=torch.half)
+        a = torch.rand(16, 128, 128, device='cuda', dtype=torch.half)
+        b = torch.rand(16, 128, 128, device='cuda', dtype=torch.half)
+        c = torch.rand(16, 128, 128, device='cuda', dtype=torch.half)
         out = torch.baddbmm(a, b, c)
         out_cpu = torch.baddbmm(a.cpu(), b.cpu(), c.cpu())
         self.assertEqual(out, out_cpu, atol=1e-3, rtol=5e-3)
@@ -1062,30 +998,18 @@ class TestMatmulCuda(InductorTestCase):
     @toleranceOverride({torch.float16: xtol(atol=1e-3, rtol=3e-3)})
     @dtypes(torch.float16)
     def test_cublas_addmm_alignment(self, dtype):
-        device = "cuda"
+        device = 'cuda'
         # perturb X, A, or B alignment
         for idx in range(3):
             for offset in range(1, 3):
                 offsets = [0, 0, 0]
                 offsets[idx] = offset
                 x_offset, a_offset, b_offset = offsets
-                A = torch.rand(
-                    (5120 * 2560 + a_offset),
-                    requires_grad=True,
-                    dtype=dtype,
-                    device=device,
-                )
+                A = torch.rand((5120 * 2560 + a_offset), requires_grad=True, dtype=dtype, device=device)
                 A = A[a_offset:].reshape(5120, 2560)
-                X = torch.rand(
-                    (26 * 2560 + x_offset),
-                    requires_grad=True,
-                    dtype=dtype,
-                    device=device,
-                )
+                X = torch.rand((26 * 2560 + x_offset), requires_grad=True, dtype=dtype, device=device)
                 X = X[x_offset:].reshape(26, 1, 2560)
-                B = torch.rand(
-                    (5120 + b_offset), requires_grad=True, dtype=dtype, device=device
-                )
+                B = torch.rand((5120 + b_offset), requires_grad=True, dtype=dtype, device=device)
                 B = B[b_offset:].reshape(5120)
                 out = torch.nn.functional.linear(X, A, B)
                 self.assertEqual(out, torch.matmul(X, A.transpose(1, 0)) + B)
@@ -1096,12 +1020,10 @@ class TestMatmulCuda(InductorTestCase):
     @dtypes(torch.float32, torch.float16, torch.bfloat16)
     @parametrize(
         "batch_size, N, M, P",
-        [
-            (2, 100, 100, 100),
-            (2, 1000, 1000, 1000),
-            (1, 10000, 1000, 10000),
-            (1, 10000, 10000, 10000),
-        ],
+        [(2, 100, 100, 100),
+         (2, 1000, 1000, 1000),
+         (1, 10000, 1000, 10000),
+         (1, 10000, 10000, 10000)],
         name_fn=lambda batch_size, N, M, P: f"{batch_size}_{N}_{M}_{P}",
     )
     def test_cublas_baddbmm_large_input(self, device, batch_size, N, M, P, dtype):
@@ -1114,8 +1036,7 @@ class TestMatmulCuda(InductorTestCase):
         A = torch.rand((N, P), device=device, dtype=dtype)
 
         def _convert_to_cpu(t):
-            return t.to(device="cpu", dtype=cpu_dtype)
-
+            return t.to(device='cpu', dtype=cpu_dtype)
         M1_cpu, M2_cpu, A_cpu = map(_convert_to_cpu, [M1, M2, A])
 
         # linear
@@ -1125,48 +1046,27 @@ class TestMatmulCuda(InductorTestCase):
         # test multiply the identity matrix
         if N == M and M == P:
             M2_eye = torch.eye(N, device=device, dtype=dtype)
-            out1_eye_gpu = torch.nn.functional.linear(
-                M1, M2_eye.t(), torch.zeros_like(A)
-            )
-            if (
-                TEST_WITH_ROCM
-                and isRocmArchAnyOf(MI200_ARCH)
-                and dtype == torch.float16
-            ):
-                self.assertEqual(
-                    M1_cpu.to(dtype=dtype), out1_eye_gpu.cpu(), atol=1e-4, rtol=0.001
-                )
+            out1_eye_gpu = torch.nn.functional.linear(M1, M2_eye.t(), torch.zeros_like(A))
+            if TEST_WITH_ROCM and isRocmArchAnyOf(MI200_ARCH) and dtype == torch.float16:
+                self.assertEqual(M1_cpu.to(dtype=dtype), out1_eye_gpu.cpu(), atol=1e-4, rtol=0.001)
             else:
                 self.assertEqual(M1_cpu.to(dtype=dtype), out1_eye_gpu.cpu())
 
         # baddbmm
         def _expand_to_batch(t: torch.Tensor):
-            return t.expand((batch_size,) + t.size())
-
+            return t.expand((batch_size, ) + t.size())
         alpha, beta = 1.0, 1.0
-        M1, M2, A, M1_cpu, M2_cpu, A_cpu = map(
-            _expand_to_batch, [M1, M2, A, M1_cpu, M2_cpu, A_cpu]
-        )
+        M1, M2, A, M1_cpu, M2_cpu, A_cpu = map(_expand_to_batch, [M1, M2, A, M1_cpu, M2_cpu, A_cpu])
 
-        out2_cpu = torch.baddbmm(A_cpu, M1_cpu, M2_cpu, beta=beta, alpha=alpha).to(
-            dtype=dtype
-        )
+        out2_cpu = torch.baddbmm(A_cpu, M1_cpu, M2_cpu, beta=beta, alpha=alpha).to(dtype=dtype)
         out2_gpu = torch.baddbmm(A, M1, M2, beta=beta, alpha=alpha).cpu()
         self.assertEqual(out2_cpu, out2_gpu)
         # test multiply the identity matrix
         if N == M and M == P:
             M2_eye = torch.eye(N, device=device, dtype=dtype).expand(batch_size, N, N)
-            out2_eye_gpu = torch.baddbmm(
-                torch.zeros_like(A), M1, M2_eye, beta=beta, alpha=alpha
-            )
-            if (
-                TEST_WITH_ROCM
-                and isRocmArchAnyOf(MI200_ARCH)
-                and dtype == torch.float16
-            ):
-                self.assertEqual(
-                    M1_cpu.to(dtype=dtype), out2_eye_gpu.cpu(), atol=1e-4, rtol=0.001
-                )
+            out2_eye_gpu = torch.baddbmm(torch.zeros_like(A), M1, M2_eye, beta=beta, alpha=alpha)
+            if TEST_WITH_ROCM and isRocmArchAnyOf(MI200_ARCH) and dtype == torch.float16:
+                self.assertEqual(M1_cpu.to(dtype=dtype), out2_eye_gpu.cpu(), atol=1e-4, rtol=0.001)
             else:
                 self.assertEqual(M1_cpu.to(dtype=dtype), out2_eye_gpu.cpu())
 
@@ -1180,28 +1080,20 @@ class TestMatmulCuda(InductorTestCase):
         inp = torch.randn(shape, shape, device=device, dtype=dtype)
         first = torch.matmul(inp, inp)
         for _ in range(10):
-            self.assertEqual(first, torch.matmul(inp, inp), atol=0.0, rtol=0.0)
+            self.assertEqual(first, torch.matmul(inp, inp), atol=0., rtol=0.)
 
     @onlyCUDA
     @skipIfRocm
     @dtypes(torch.half, torch.bfloat16)
     @parametrize("batched", [False, True])
-    @unittest.skipIf(
-        not SM100OrLater, "cuBLAS integration for batch invariance is only on Blackwell"
-    )
+    @unittest.skipIf(not SM100OrLater, "cuBLAS integration for batch invariance is only on Blackwell")
     @serialTest()
     def test_cublas_batch_invariance_blackwell(self, device, dtype, batched):
         orig_bf16 = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
         orig_fp16 = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
-        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (
-            False,
-            False,
-        )
-        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = (
-            False,
-            False,
-        )
-        with blas_library_context("cublaslt"):
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (False, False)
+        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = (False, False)
+        with blas_library_context('cublaslt'):
             N = 2048
             K = 6144
             M_max = 32
@@ -1225,16 +1117,12 @@ class TestMatmulCuda(InductorTestCase):
 
     # TODO(future PR): enable compile for torch.nn.functional.grouped_mm fallback path
     @onlyOn(["cuda", "xpu"])
-    @unittest.skipIf(
-        TEST_CUDA and not SM90OrLater, "Grouped gemm with compile supported on SM90"
-    )
+    @unittest.skipIf(TEST_CUDA and not SM90OrLater, "Grouped gemm with compile supported on SM90")
     @parametrize("op", ["2d/2d", "2d/3d", "3d/2d", "3d/3d"])
     @parametrize("a_row_major", [False, True])
     @parametrize("b_row_major", [False, True])
     @parametrize("max_autotune", [False, True])
-    def test_grouped_gemm_compiled(
-        self, device, op, a_row_major, b_row_major, max_autotune
-    ):
+    def test_grouped_gemm_compiled(self, device, op, a_row_major, b_row_major, max_autotune):
         if max_autotune and torch.device(device).type == "xpu":
             self.skipTest("XPU has no Triton grouped_mm template, only the ATEN kernel")
         dtype_AB = torch.bfloat16
@@ -1264,9 +1152,7 @@ class TestMatmulCuda(InductorTestCase):
             if not a_row_major and not b_row_major:
                 offs = torch.tensor([0, 1, 6, 6, 7], device=device, dtype=dtype_offset)
             else:
-                offs = torch.tensor(
-                    [0, 8, 16, 16, 27], device=device, dtype=dtype_offset
-                )
+                offs = torch.tensor([0, 8, 16, 16, 27], device=device, dtype=dtype_offset)
             ngroups = offs.shape[0]
             k = offs[-1]
             k_align = (k + align - 1) // align * align
@@ -1280,18 +1166,13 @@ class TestMatmulCuda(InductorTestCase):
             else:
                 B = torch.randn(k, n_align, device=device, dtype=dtype_AB).t()[:n, :]
         elif op == "2d/3d":
-            n, k = (
-                7,
-                259,
-            )  # k is larger here, to validate iterating over k tiles on an op
+            n, k = 7, 259  # k is larger here, to validate iterating over k tiles on an op
             n_align = (n + align - 1) // align * align
             k_align = (k + align - 1) // align * align
             if a_row_major:
                 offs = torch.tensor([0, 1, 3, 3, 5], device=device, dtype=dtype_offset)
             else:
-                offs = torch.tensor(
-                    [0, 8, 16, 16, 19], device=device, dtype=dtype_offset
-                )
+                offs = torch.tensor([0, 8, 16, 16, 19], device=device, dtype=dtype_offset)
             ngroups = offs.shape[0]
             m = offs[-1]
             m_align = (m + align - 1) // align * align
@@ -1301,13 +1182,11 @@ class TestMatmulCuda(InductorTestCase):
             else:
                 A = torch.randn(k, m_align, device=device, dtype=dtype_AB).t()[:m, :]
             if b_row_major:
-                B = torch.randn(ngroups, n, k_align, device=device, dtype=dtype_AB)[
-                    :, :, :k
-                ]
+                B = torch.randn(ngroups, n, k_align, device=device, dtype=dtype_AB)[:, :, :k]
             else:
-                B = torch.randn(
-                    ngroups, k, n_align, device=device, dtype=dtype_AB
-                ).transpose(-2, -1)[:, :n, :]
+                B = torch.randn(ngroups, k, n_align, device=device, dtype=dtype_AB).transpose(
+                    -2, -1
+                )[:, :n, :]
         elif op == "3d/2d":
             m, k = 3, 13
             m_align = (m + align - 1) // align * align
@@ -1318,13 +1197,11 @@ class TestMatmulCuda(InductorTestCase):
             n_align = (n + align - 1) // align * align
 
             if a_row_major:
-                A = torch.randn(ngroups, m, k_align, device=device, dtype=dtype_AB)[
-                    :, :, :k
-                ]
+                A = torch.randn(ngroups, m, k_align, device=device, dtype=dtype_AB)[:, :, :k]
             else:
-                A = torch.randn(
-                    ngroups, k, m_align, device=device, dtype=dtype_AB
-                ).transpose(-2, -1)[:, :m, :]
+                A = torch.randn(ngroups, k, m_align, device=device, dtype=dtype_AB).transpose(
+                    -2, -1
+                )[:, :m, :]
             if b_row_major:
                 B = torch.randn(n, k_align, device=device, dtype=dtype_AB)[:, :k]
             else:
@@ -1337,21 +1214,17 @@ class TestMatmulCuda(InductorTestCase):
             n_align = (n + align - 1) // align * align
             k_align = (k + align - 1) // align * align
             if a_row_major:
-                A = torch.randn(ngroups, m, k_align, device=device, dtype=dtype_AB)[
-                    :, :, :k
-                ]
+                A = torch.randn(ngroups, m, k_align, device=device, dtype=dtype_AB)[:, :, :k]
             else:
-                A = torch.randn(
-                    ngroups, k, m_align, device=device, dtype=dtype_AB
-                ).transpose(-2, -1)[:, :m, :]
+                A = torch.randn(ngroups, k, m_align, device=device, dtype=dtype_AB).transpose(
+                    -2, -1
+                )[:, :m, :]
             if b_row_major:
-                B = torch.randn(ngroups, n, k_align, device=device, dtype=dtype_AB)[
-                    :, :, :k
-                ]
+                B = torch.randn(ngroups, n, k_align, device=device, dtype=dtype_AB)[:, :, :k]
             else:
-                B = torch.randn(
-                    ngroups, k, n_align, device=device, dtype=dtype_AB
-                ).transpose(-2, -1)[:, :n, :]
+                B = torch.randn(ngroups, k, n_align, device=device, dtype=dtype_AB).transpose(
+                    -2, -1
+                )[:, :n, :]
         else:
             raise AssertionError(f"Invalid op: {op}")
 
@@ -1363,17 +1236,13 @@ class TestMatmulCuda(InductorTestCase):
             contiguous_stride = torch.empty_like(C_ref).stride()
             self.assertEqual(C_ref.stride(), contiguous_stride)
         if not IS_BIG_GPU and max_autotune:
-            with self.assertRaisesRegex(
-                torch._inductor.exc.InductorError, "NoValidChoicesError"
-            ):
+            with self.assertRaisesRegex(torch._inductor.exc.InductorError, "NoValidChoicesError"):
                 C = f(A, B.transpose(-2, -1), offs=offs)
         else:
             C = f(A, B.transpose(-2, -1), offs=offs)
             self.assertEqual(C, C_ref)
 
-    def grouped_gemm_cublaslt_common(
-        self, op, jagged_size, a_row_major, b_row_major, dtype
-    ):
+    def grouped_gemm_cublaslt_common(self, op, jagged_size, a_row_major, b_row_major, dtype):
         device = "cuda"
         element_size = dtype.itemsize
         align = 16 // element_size  # 8 for bf16
@@ -1384,9 +1253,7 @@ class TestMatmulCuda(InductorTestCase):
             m, n = 3, 7
             m_align = (m + align - 1) // align * align
             n_align = (n + align - 1) // align * align
-            offs = torch.tensor(
-                [0, 8, 16, 16, jagged_size], device=device, dtype=torch.int32
-            )
+            offs = torch.tensor([0, 8, 16, 16, jagged_size], device=device, dtype=torch.int32)
             k = jagged_size
             k_align = (k + align - 1) // align * align
 
@@ -1404,9 +1271,7 @@ class TestMatmulCuda(InductorTestCase):
             n, k = 7, 32
             n_align = (n + align - 1) // align * align
             k_align = (k + align - 1) // align * align
-            offs = torch.tensor(
-                [0, 8, 16, 16, jagged_size], device=device, dtype=torch.int32
-            )
+            offs = torch.tensor([0, 8, 16, 16, jagged_size], device=device, dtype=torch.int32)
             m = jagged_size
             m_align = (m + align - 1) // align * align
             ngroups = offs.shape[0]
@@ -1416,34 +1281,28 @@ class TestMatmulCuda(InductorTestCase):
             else:
                 A = torch.randn(k, m_align, device=device, dtype=dtype).t()[:m, :]
             if b_row_major:
-                B = torch.randn(ngroups, n, k_align, device=device, dtype=dtype)[
-                    :, :, :k
-                ]
+                B = torch.randn(ngroups, n, k_align, device=device, dtype=dtype)[:, :, :k]
             else:
-                B = torch.randn(
-                    ngroups, k, n_align, device=device, dtype=dtype
-                ).transpose(-2, -1)[:, :n, :]
+                B = torch.randn(ngroups, k, n_align, device=device, dtype=dtype).transpose(
+                    -2, -1
+                )[:, :n, :]
 
         elif op == "3d/2d":
             # Jagged N with aligned offsets.
             m, k = 3, 32
             m_align = (m + align - 1) // align * align
             k_align = (k + align - 1) // align * align
-            offs = torch.tensor(
-                [0, 8, 16, 16, jagged_size], device=device, dtype=torch.int32
-            )
+            offs = torch.tensor([0, 8, 16, 16, jagged_size], device=device, dtype=torch.int32)
             n = jagged_size
             n_align = (n + align - 1) // align * align
             ngroups = offs.shape[0]
 
             if a_row_major:
-                A = torch.randn(ngroups, m, k_align, device=device, dtype=dtype)[
-                    :, :, :k
-                ]
+                A = torch.randn(ngroups, m, k_align, device=device, dtype=dtype)[:, :, :k]
             else:
-                A = torch.randn(
-                    ngroups, k, m_align, device=device, dtype=dtype
-                ).transpose(-2, -1)[:, :m, :]
+                A = torch.randn(ngroups, k, m_align, device=device, dtype=dtype).transpose(
+                    -2, -1
+                )[:, :m, :]
             if b_row_major:
                 B = torch.randn(n, k_align, device=device, dtype=dtype)[:, :k]
             else:
@@ -1460,21 +1319,17 @@ class TestMatmulCuda(InductorTestCase):
             offs = None
 
             if a_row_major:
-                A = torch.randn(ngroups, m, k_align, device=device, dtype=dtype)[
-                    :, :, :k
-                ]
+                A = torch.randn(ngroups, m, k_align, device=device, dtype=dtype)[:, :, :k]
             else:
-                A = torch.randn(
-                    ngroups, k, m_align, device=device, dtype=dtype
-                ).transpose(-2, -1)[:, :m, :]
+                A = torch.randn(ngroups, k, m_align, device=device, dtype=dtype).transpose(
+                    -2, -1
+                )[:, :m, :]
             if b_row_major:
-                B = torch.randn(ngroups, n, k_align, device=device, dtype=dtype)[
-                    :, :, :k
-                ]
+                B = torch.randn(ngroups, n, k_align, device=device, dtype=dtype)[:, :, :k]
             else:
-                B = torch.randn(
-                    ngroups, k, n_align, device=device, dtype=dtype
-                ).transpose(-2, -1)[:, :n, :]
+                B = torch.randn(ngroups, k, n_align, device=device, dtype=dtype).transpose(
+                    -2, -1
+                )[:, :n, :]
 
         return A, B.transpose(-2, -1), offs
 
@@ -1508,45 +1363,31 @@ class TestMatmulCuda(InductorTestCase):
             return torch.cat(outputs, dim=1)
         return torch.stack([torch.mm(a, b) for a, b in zip(A, B)])
 
-    @unittest.skipIf(
-        not PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM,
-        "requires CUDA >= 13.3 and SM9.x-SM11.x",
-    )
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM, "requires CUDA >= 13.3 and SM9.x-SM11.x")
     @parametrize("op", ["2d/2d", "2d/3d", "3d/2d", "3d/3d"])
     @parametrize("jagged_size", [31, 32])
     @parametrize("a_row_major", [False, True])
     @parametrize("b_row_major", [False, True])
     @parametrize("dtype", [torch.float16, torch.bfloat16])
-    def test_grouped_gemm_cublaslt(
-        self, op, jagged_size, a_row_major, b_row_major, dtype
-    ):
-        A, B, offs = self.grouped_gemm_cublaslt_common(
-            op, jagged_size, a_row_major, b_row_major, dtype
-        )
+    def test_grouped_gemm_cublaslt(self, op, jagged_size, a_row_major, b_row_major, dtype):
+        A, B, offs = self.grouped_gemm_cublaslt_common(op, jagged_size, a_row_major, b_row_major, dtype)
         C_ref = self.grouped_gemm_reference(A, B, offs)
         with prefer_cublaslt_grouped_gemm():
             C = torch._grouped_mm(A, B, offs=offs)
         self.assertEqual(C, C_ref)
 
-    @unittest.skipIf(
-        not PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM,
-        "requires CUDA >= 13.3 and SM9.x-SM11.x",
-    )
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM, "requires CUDA >= 13.3 and SM9.x-SM11.x")
     @parametrize("op", ["2d/2d", "2d/3d", "3d/2d", "3d/3d"])
     @parametrize("jagged_size", [31, 32])
     @parametrize("a_row_major", [False, True])
     @parametrize("b_row_major", [False, True])
     @parametrize("dtype", [torch.float16, torch.bfloat16])
     @parametrize("mode", ["default", "reduce-overhead"])
-    def test_grouped_gemm_cublaslt_compiled(
-        self, op, jagged_size, a_row_major, b_row_major, dtype, mode
-    ):
+    def test_grouped_gemm_cublaslt_compiled(self, op, jagged_size, a_row_major, b_row_major, dtype, mode):
         def f_ref(A, B, offs):
             return torch._grouped_mm(A, B, offs=offs)
 
-        A, B, offs = self.grouped_gemm_cublaslt_common(
-            op, jagged_size, a_row_major, b_row_major, dtype
-        )
+        A, B, offs = self.grouped_gemm_cublaslt_common(op, jagged_size, a_row_major, b_row_major, dtype)
         with prefer_cublaslt_grouped_gemm():
             f = torch.compile(f_ref, fullgraph=True, mode=mode)
             C_ref = f_ref(A, B, offs)
@@ -1561,7 +1402,7 @@ class TestMatmulCuda(InductorTestCase):
         ngroups = 5
         # Create a doubly-non-contiguous 2D matrix: stride on both dims > 1
         A_full = torch.randn(3, 2 * k, device=device, dtype=dtype)
-        A = A_full[:, 0 : 2 * k : 2]  # shape (3, k), strides (2*k, 2)
+        A = A_full[:, 0:2 * k:2]  # shape (3, k), strides (2*k, 2)
         self.assertNotEqual(A.stride(-1), 1)
         self.assertNotEqual(A.stride(-2), 1)
 
@@ -1602,10 +1443,7 @@ class TestMatmulCuda(InductorTestCase):
         C = torch._grouped_mm(A, B, offs=offs)
         self.assertEqual(C.float(), C_ref, atol=0.2, rtol=1.6e-2)
 
-    @unittest.skipIf(
-        not PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM,
-        "requires CUDA >= 13.3 and SM9.x-SM11.x",
-    )
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM, "requires CUDA >= 13.3 and SM9.x-SM11.x")
     @parametrize("op", ["2d/2d", "2d/3d", "3d/3d"])
     def test_grouped_gemm_cublaslt_int64_indexing(self, op):
         # Verify that the int64 indexing path works correctly when a
@@ -1615,7 +1453,7 @@ class TestMatmulCuda(InductorTestCase):
         device = "cuda"
         dtype = torch.bfloat16
 
-        big_ld = 1 << 31  # > INT32_MAX, divisible by 8
+        big_ld = (1 << 31)  # > INT32_MAX, divisible by 8
         K = 8
 
         if op == "3d/3d":
@@ -1677,27 +1515,14 @@ class TestMatmulCuda(InductorTestCase):
 
         # env var that enables the backend, and a substring of its kernel name for both equal and unequal K
         env_var, CK_EQUAL_K_HINT, CK_UNEQUAL_K_HINT = {
-            "ck": (
-                "ROCM_ALLOW_GROUP_GEMM_CK",
-                "kernel_grouped_gemm_xdl_splitk",
-                "kernel_grouped_gemm_xdl_splitk",
-            ),
+            "ck": ("ROCM_ALLOW_GROUP_GEMM_CK", "kernel_grouped_gemm_xdl_splitk", "kernel_grouped_gemm_xdl_splitk"),
             # matches ck_tile::GroupedGemmKernel and the StreamingGroupedGemmKernel built on it
-            "ck_tile": (
-                "ROCM_ALLOW_GROUP_GEMM_CK_TILE",
-                "GroupedGemmKernel",
-                "GroupedGemmKernel",
-            ),
+            "ck_tile": ("ROCM_ALLOW_GROUP_GEMM_CK_TILE", "GroupedGemmKernel", "GroupedGemmKernel"),
         }[backend]
         # ck_tile is on by default and is tried before ck, so the other backend is turned off
-        other_env_var = {
-            "ck": "ROCM_ALLOW_GROUP_GEMM_CK_TILE",
-            "ck_tile": "ROCM_ALLOW_GROUP_GEMM_CK",
-        }[backend]
+        other_env_var = {"ck": "ROCM_ALLOW_GROUP_GEMM_CK_TILE", "ck_tile": "ROCM_ALLOW_GROUP_GEMM_CK"}[backend]
         if backend == "ck_tile" and not isRocmArchAnyOf(MI300_ARCH + MI350_ARCH):
-            raise unittest.SkipTest(
-                "ck_tile grouped gemm is only dispatched on gfx942 and gfx950"
-            )
+            raise unittest.SkipTest("ck_tile grouped gemm is only dispatched on gfx942 and gfx950")
         HIPBLASLT_HINT = "Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs"
 
         def has_ck_kernel(kernels: set[str], hint: str) -> bool:
@@ -1736,15 +1561,9 @@ class TestMatmulCuda(InductorTestCase):
                 kernels.add(evt.key)
             return kernels
 
-        with (
-            rocm_group_gemm_ck_env("0", var=other_env_var),
-            rocm_group_gemm_ck_env("0", var=env_var),
-        ):
+        with rocm_group_gemm_ck_env("0", var=other_env_var), rocm_group_gemm_ck_env("0", var=env_var):
             self.assertTrue(uses_hipblaslt(collect_kernel_names(equal_k=True)))
-        with (
-            rocm_group_gemm_ck_env("0", var=other_env_var),
-            rocm_group_gemm_ck_env("1", var=env_var),
-        ):
+        with rocm_group_gemm_ck_env("0", var=other_env_var), rocm_group_gemm_ck_env("1", var=env_var):
             ck_equal_kernels = collect_kernel_names(equal_k=True)
             self.assertTrue(has_ck_kernel(ck_equal_kernels, CK_EQUAL_K_HINT))
 
@@ -1753,16 +1572,9 @@ class TestMatmulCuda(InductorTestCase):
 
         # Unset, the heuristic picks ck_tile for a small GEMM and hipBLASLt for one above every GPU's threshold
         if backend == "ck_tile":
-            with (
-                rocm_group_gemm_ck_env("0", var=other_env_var),
-                rocm_group_gemm_ck_env(None, var=env_var),
-            ):
-                self.assertTrue(
-                    has_ck_kernel(collect_kernel_names(equal_k=True), CK_EQUAL_K_HINT)
-                )
-                large_kernels = collect_kernel_names(
-                    equal_k=True, size=(2, 4096, 4096, 4096)
-                )
+            with rocm_group_gemm_ck_env("0", var=other_env_var), rocm_group_gemm_ck_env(None, var=env_var):
+                self.assertTrue(has_ck_kernel(collect_kernel_names(equal_k=True), CK_EQUAL_K_HINT))
+                large_kernels = collect_kernel_names(equal_k=True, size=(2, 4096, 4096, 4096))
                 self.assertFalse(has_ck_kernel(large_kernels, CK_EQUAL_K_HINT))
                 self.assertTrue(uses_hipblaslt(large_kernels))
 
@@ -1770,9 +1582,7 @@ class TestMatmulCuda(InductorTestCase):
     @skipXPU
     def test_grouped_gemm_ck_tile_bf16_rounding(self):
         if not isRocmArchAnyOf(MI300_ARCH + MI350_ARCH):
-            raise unittest.SkipTest(
-                "ck_tile grouped gemm is only dispatched on gfx942 and gfx950"
-            )
+            raise unittest.SkipTest("ck_tile grouped gemm is only dispatched on gfx942 and gfx950")
         # Truncating float to bf16 stays within the default bf16 tolerance, so check the direction of the rounding
         # error instead: truncation always rounds toward zero, round-to-nearest only about half the time.
         G, M, N, K = 4, 64, 128, 256
@@ -1780,17 +1590,11 @@ class TestMatmulCuda(InductorTestCase):
         b = torch.randn(G, N, K, device="cuda", dtype=torch.bfloat16)
         offs = torch.arange(1, G + 1, device="cuda", dtype=torch.int32) * M
         with rocm_group_gemm_ck_env("1", var="ROCM_ALLOW_GROUP_GEMM_CK_TILE"):
-            out = F.grouped_mm(
-                a, b.transpose(-2, -1), offs=offs, out_dtype=torch.bfloat16
-            )
-        ref = torch.cat(
-            [a[g * M : (g + 1) * M].double() @ b[g].double().t() for g in range(G)]
-        )
+            out = F.grouped_mm(a, b.transpose(-2, -1), offs=offs, out_dtype=torch.bfloat16)
+        ref = torch.cat([a[g * M:(g + 1) * M].double() @ b[g].double().t() for g in range(G)])
         diff = out.double() != ref
         toward_zero = (out.double().abs() < ref.abs())[diff].float().mean().item()
-        self.assertLess(
-            toward_zero, 0.6
-        )  # round-to-nearest gives about 0.5, truncation about 1.0
+        self.assertLess(toward_zero, 0.6)  # round-to-nearest gives about 0.5, truncation about 1.0
 
     @onlyCUDA
     @parametrize("input_dtype", [torch.float32, torch.float16, torch.bfloat16])
@@ -1806,27 +1610,14 @@ class TestMatmulCuda(InductorTestCase):
                 raise unittest.SkipTest(msg)
             if input_dtype == torch.bfloat16 and N == 1 and K == 64 and batch_size:
                 raise unittest.SkipTest(msg)
-            if (
-                input_dtype == torch.float16
-                and M == 32
-                and N == 1
-                and K == 64
-                and batch_size == 1
-            ):
+            if input_dtype == torch.float16 and M == 32 and N == 1 and K == 64 and batch_size == 1:
                 raise unittest.SkipTest(msg)
-            if (
-                input_dtype == torch.float16
-                and M == 64
-                and N == 1
-                and K == 64
-                and batch_size == 1
-            ):
+            if input_dtype == torch.float16 and M == 64 and N == 1 and K == 64 and batch_size == 1:
                 raise unittest.SkipTest(msg)
 
         device = "cuda"
         dtype = input_dtype
         with blas_library_context(backend):
-
             def create_inputs(B=None):
                 if B is None:
                     a = torch.randn(M, K, device=device, dtype=dtype)
@@ -1860,22 +1651,15 @@ class TestMatmulCuda(InductorTestCase):
                 else:
                     if batch_size:
                         out = torch.bmm(a, b, out_dtype=output_dtype)
-                        baseline = (
-                            torch.bmm(a_fp32, b_fp32)
-                            if output_dtype == torch.float32
-                            else torch.bmm(a, b)
-                        )
+                        baseline = torch.bmm(a_fp32, b_fp32) if output_dtype == torch.float32 else torch.bmm(a, b)
                     else:
                         out = torch.mm(a, b, out_dtype=output_dtype)
-                        baseline = (
-                            torch.mm(a_fp32, b_fp32)
-                            if output_dtype == torch.float32
-                            else torch.mm(a, b)
-                        )
+                        baseline = torch.mm(a_fp32, b_fp32) if output_dtype == torch.float32 else torch.mm(a, b)
 
                     self.assertEqual(out.dtype, output_dtype)
 
                     torch.testing.assert_close(out, baseline, atol=1e-3, rtol=1e-3)
+
 
     @onlyCUDA
     @parametrize("input_dtype", [torch.float32, torch.float16, torch.bfloat16])
@@ -1886,44 +1670,23 @@ class TestMatmulCuda(InductorTestCase):
     @parametrize("broadcast_self", [False, True])
     @parametrize("high_precision_self", [False, True])
     @parametrize("backend", ["cublas", "cublaslt"])
-    def test_addmm_baddmm_dtype_overload(
-        self,
-        input_dtype,
-        M,
-        N,
-        K,
-        batch_size,
-        broadcast_self,
-        high_precision_self,
-        backend,
-    ):
-        if torch.version.hip and (_get_torch_rocm_version() < (7, 2, 1)):
+    def test_addmm_baddmm_dtype_overload(self, input_dtype, M, N, K, batch_size, broadcast_self, high_precision_self, backend):
+        if torch.version.hip and (
+            _get_torch_rocm_version() < (7, 2, 1)
+        ):
             msg = "accuracy regression in hipblas and hipblaslt in ROCm 7.0 for certain shapes"
             if input_dtype == torch.bfloat16 and N == 1 and K == 32 and batch_size:
                 raise unittest.SkipTest(msg)
             if input_dtype == torch.bfloat16 and N == 1 and K == 64 and batch_size:
                 raise unittest.SkipTest(msg)
-            if (
-                input_dtype == torch.float16
-                and M == 32
-                and N == 1
-                and K == 64
-                and batch_size == 1
-            ):
+            if input_dtype == torch.float16 and M == 32 and N == 1 and K == 64 and batch_size == 1:
                 raise unittest.SkipTest(msg)
-            if (
-                input_dtype == torch.float16
-                and M == 64
-                and N == 1
-                and K == 64
-                and batch_size == 1
-            ):
+            if input_dtype == torch.float16 and M == 64 and N == 1 and K == 64 and batch_size == 1:
                 raise unittest.SkipTest(msg)
 
         device = "cuda"
         dtype = input_dtype
         with blas_library_context(backend):
-
             def create_inputs(B, broadcast_self):
                 if B is None:
                     a = torch.randn(M, K, device=device, dtype=dtype)
@@ -1940,11 +1703,7 @@ class TestMatmulCuda(InductorTestCase):
 
             a, b, c = create_inputs(batch_size, broadcast_self)
 
-            a_fp32, b_fp32, c_fp32 = (
-                a.to(torch.float32),
-                b.to(torch.float32),
-                c.to(torch.float32),
-            )
+            a_fp32, b_fp32, c_fp32 = a.to(torch.float32), b.to(torch.float32), c.to(torch.float32)
 
             output_dtypes = [torch.float32]
 
@@ -1990,6 +1749,7 @@ class TestMatmulCuda(InductorTestCase):
                     torch.testing.assert_close(out, baseline, atol=1e-3, rtol=1e-3)
                     torch.testing.assert_close(out_ten, out, atol=0, rtol=0)
 
+
     @onlyCUDA
     @parametrize("batch_size", [1, 32])
     @parametrize("backend", ["cublas", "cublaslt"])
@@ -2021,13 +1781,7 @@ class TestMatmulCuda(InductorTestCase):
                 torch.addmm(c, a, b, out_dtype=torch.float32)
 
             with self.assertRaises(Exception):
-                torch.bmm(
-                    expand(
-                        a,
-                    ),
-                    expand(b),
-                    out_dtype=torch.float32,
-                )
+                torch.bmm(expand(a,), expand(b), out_dtype=torch.float32)
 
             with self.assertRaises(Exception):
                 torch.mm(a, b, out_dtype=torch.float32)
@@ -2035,15 +1789,7 @@ class TestMatmulCuda(InductorTestCase):
             torch.backends.cuda.matmul.allow_fp16_accumulation = orig_fp16_accum
 
     @onlyCUDA
-    @parametrize(
-        "ops",
-        [
-            ("mm", torch.mm),
-            ("bmm", torch.bmm),
-            ("addmm", torch.addmm),
-            ("baddbmm", torch.baddbmm),
-        ],
-    )
+    @parametrize("ops", [("mm", torch.mm), ("bmm", torch.bmm), ("addmm", torch.addmm), ("baddbmm", torch.baddbmm)])
     def test_input_dimension_checking_out_dtype(self, ops):
         op_name, op = ops
         B = 2
@@ -2061,9 +1807,7 @@ class TestMatmulCuda(InductorTestCase):
             c = torch.randn(B, M, N, device="cuda", dtype=torch.bfloat16)
             extra_dim_b = a.clone().unsqueeze(0)
 
-            mismatch_k_err = (
-                "Expected size for first two dimensions of batch2 tensor to be"
-            )
+            mismatch_k_err = "Expected size for first two dimensions of batch2 tensor to be"
             extra_dim_err = "batch2 must be a 3D tensor"
         else:
             a = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
@@ -2089,14 +1833,9 @@ class TestMatmulCuda(InductorTestCase):
                 op(c, extra_dim_b, out_dtype=torch.float32)
 
         if is_batched():
-            with self.assertRaisesRegex(
-                RuntimeError,
-                "Expected size for first two dimensions of batch2 tensor to be",
-            ):
+            with self.assertRaisesRegex(RuntimeError, "Expected size for first two dimensions of batch2 tensor to be"):
                 # Test mismatch B for bmm/baddbmm
-                mismatch_batch_dim_b = torch.randn(
-                    B + 1, K, N, device="cuda", dtype=torch.bfloat16
-                )
+                mismatch_batch_dim_b = torch.randn(B + 1, K, N, device="cuda", dtype=torch.bfloat16)
                 if is_addmm():
                     op(c, a, mismatch_batch_dim_b, out_dtype=torch.float32)
                 else:
@@ -2151,11 +1890,7 @@ class TestMixedDtypesLinearCuda(TestCase):
             weightq = (
                 pack_int4_to_int8(weight.T) if dtypeq == torch.quint4x2 else weight.T
             )
-            output_ref = (
-                torch.mm(input_ref.float(), weight_ref)
-                .to(input.dtype)
-                .reshape(*input.shape[:-1], n)
-            )
+            output_ref = torch.mm(input_ref.float(), weight_ref).to(input.dtype).reshape(*input.shape[:-1], n)
             output = torch.ops.aten._mixed_dtypes_linear(
                 input,
                 quantized_weight_reorder_for_mixed_dtypes_linear_cutlass(
@@ -2169,11 +1904,9 @@ class TestMixedDtypesLinearCuda(TestCase):
             weight_ref = weight.to(torch.float32) * scale.float().view(n, 1)
             weightq = pack_int4_to_int8(weight) if dtypeq == torch.quint4x2 else weight
             bias_ref = bias.float().view(1, n) if add_bias else None
-            output_ref = (
-                torch.nn.functional.linear(input_ref.float(), weight_ref, bias=bias_ref)
-                .to(input.dtype)
-                .reshape(*input.shape[:-1], n)
-            )
+            output_ref = torch.nn.functional.linear(
+                input_ref.float(), weight_ref, bias=bias_ref
+            ).to(input.dtype).reshape(*input.shape[:-1], n)
             if activation == "relu":
                 relu = torch.nn.ReLU()
                 output_ref = relu(output_ref)
@@ -2225,14 +1958,9 @@ class TestMixedDtypesLinearCuda(TestCase):
                 atol,
             )
 
+instantiate_device_type_tests(TestMatmulCuda, globals(), except_for="cpu", allow_xpu=True)
+instantiate_device_type_tests(TestMixedDtypesLinearCuda, globals(), except_for="cpu", allow_xpu=True)
 
-instantiate_device_type_tests(
-    TestMatmulCuda, globals(), except_for="cpu", allow_xpu=True
-)
-instantiate_device_type_tests(
-    TestMixedDtypesLinearCuda, globals(), except_for="cpu", allow_xpu=True
-)
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     TestCase._default_dtype_check_enabled = True
     run_tests()
