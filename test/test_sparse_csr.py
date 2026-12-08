@@ -3110,6 +3110,27 @@ class TestSparseCSRDevice(TestCase):
                 self.assertEqual(out.values().double(), expected.values(), atol=2e-2, rtol=1.6e-2)
 
     @onlyAccelerator
+    @skipCUDAIfRocm
+    @dtypes(torch.float32, torch.complex64)
+    @dtypesIfCUDA(torch.float32, torch.complex64, torch.half, torch.bfloat16)
+    @toleranceOverride({torch.float32: tol(atol=1e-3, rtol=1e-3), torch.complex64: tol(atol=1e-3, rtol=1e-3),
+                        torch.float16: tol(atol=2e-2, rtol=1.6e-2), torch.bfloat16: tol(atol=1e-1, rtol=1.6e-2)})
+    def test_sampled_addmm_large_layouts(self, device, dtype):
+        # On CUDA, mat2 is copied to column-major order once nnz * mat1.shape[-1] reaches 2**23.
+        m, n, k, nnz = 160, 512, 128, 70000
+        alpha, beta = 0.75, 0.5
+        for batch in [(), (2,)]:
+            c = self.genSparseCSRTensor((*batch, m, n), nnz, dtype=dtype, device=device, index_dtype=torch.int64)
+            a = make_tensor((*batch, m, k), dtype=dtype, device=device, low=-1, high=1)
+            b = make_tensor((*batch, k, n), dtype=dtype, device=device, low=-1, high=1)
+            spy_c = torch.sparse_csr_tensor(c.crow_indices(), c.col_indices(), torch.ones_like(c.values()), size=c.shape)
+            expected = alpha * (a @ b) * spy_c.to_dense() + beta * c.to_dense()
+            b_layouts = [b, b.mT.contiguous().mT, b.mH.contiguous().mH, make_tensor(b.shape, dtype=dtype, device=device, noncontiguous=True).copy_(b)]
+            for a_, b_ in itertools.product([a, a.mT.contiguous().mT], b_layouts):
+                actual = torch.sparse.sampled_addmm(c, a_, b_, alpha=alpha, beta=beta)
+                self.assertEqual(actual.to_dense(), expected)
+
+    @onlyAccelerator
     @dtypes(torch.float32, torch.float64, torch.complex64, torch.complex128)
     def test_sampled_addmm_errors(self, device, dtype):
         # test that the errors are the same for dense and sparse sampled versions

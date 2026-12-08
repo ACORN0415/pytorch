@@ -1475,6 +1475,19 @@ void sampled_addmm_out_sparse_csr(
   TORCH_INTERNAL_ASSERT_DEBUG_ONLY(batchCount(A) == batchCount(B));
   TORCH_INTERNAL_ASSERT_DEBUG_ONLY(batchCount(A) == batchCount(C));
 
+  // Every specified element reads a whole column of B, and with a row-major B
+  // those reads are strided: both cuSPARSE and the bfloat16 kernel are then up
+  // to an order of magnitude slower. Once that costs more than a copy of B, run
+  // on a column-major copy.
+  const int64_t nnz = C.values().size(-1);
+  const bool large = nnz * A.size(-1) >= (int64_t{1} << 23);
+  if (large && nnz >= B.size(-1) &&
+      !is_blas_compatible_column_major_order(B)) {
+    sampled_addmm_out_sparse_csr(
+        A, cloneBatchedColumnMajor(B), beta, alpha, C);
+    return;
+  }
+
   // cuSPARSE SDDMM has a native float16 kernel (with float32 accumulation) but
   // no bfloat16 kernel: cusparseSDDMM_bufferSize returns
   // CUSPARSE_STATUS_NOT_SUPPORTED for bfloat16 even on Ampere/Ada (e.g. sm_89),
@@ -1483,7 +1496,11 @@ void sampled_addmm_out_sparse_csr(
   // opmath type, so no float32 copies of the inputs or of the result are made.
   // float16 keeps its native cuSPARSE path below.
   if (C.scalar_type() == kBFloat16) {
-    sampled_addmm_out_sparse_csr_bfloat16(A, B, beta, alpha, C);
+    // Unlike cuSPARSE, the kernel reads A where it is, so a strided row of A
+    // is as slow as a strided column of B.
+    const bool copy_A = large && nnz >= A.size(-2) && A.stride(-1) != 1;
+    sampled_addmm_out_sparse_csr_bfloat16(
+        copy_A ? A.contiguous() : A, B, beta, alpha, C);
     return;
   }
 
