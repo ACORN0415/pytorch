@@ -525,9 +525,16 @@ void dispatch_bf16_grouped_kernel_on_tile_size(
   bool small = (M <= 128 || N <= 128);
   cudaDeviceProp* properties = at::cuda::getCurrentDeviceProperties();
   if (properties != nullptr && properties->major == 8) {
-    bf16bf16_grouped_gemm_impl_sm80<a_row_major, b_row_major>(
-        mat_a, mat_b, offs, out);
-    return;
+    // sm80_grouped_mm_supported never selects two column-major inputs, so that
+    // kernel is not instantiated.
+    if constexpr (a_row_major || b_row_major) {
+      bf16bf16_grouped_gemm_impl_sm80<a_row_major, b_row_major>(
+          mat_a, mat_b, offs, out);
+      return;
+    } else {
+      TORCH_INTERNAL_ASSERT(
+          false, "grouped mm on SM8x got two column-major inputs");
+    }
   }
   const bool sm10x = properties != nullptr && properties->major == 10;
   const bool sm11x = properties != nullptr && properties->major == 11;
