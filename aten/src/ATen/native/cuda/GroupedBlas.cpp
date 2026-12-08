@@ -1147,9 +1147,10 @@ enum class GroupedMMKernel { Fallback, CublasLt, Cutlass, CkTile, Ck };
 // The SM8x CUTLASS kernel reads and writes 16 bytes at a time along the
 // contiguous dimension of each operand. It is used when no group can start in
 // the middle of such a vector whatever the offsets are, and no vector runs
-// past the end of a row. Other inputs keep the per-group fallback, which
-// accepts them.
-static bool sm80_grouped_mm_supported(const Tensor& mat_a, const Tensor& mat_b) {
+// past the end of a row. It packs its arguments with one thread per group in a
+// single block, so it takes fewer than 1024 groups. Other inputs keep the
+// per-group fallback, which accepts them.
+static bool sm80_grouped_mm_supported(const Tensor& mat_a, const Tensor& mat_b, const std::optional<at::Tensor>& offs) {
 #if defined(_WIN32) || !defined(CUDA_VERSION)
   return false;
 #else
@@ -1161,6 +1162,10 @@ static bool sm80_grouped_mm_supported(const Tensor& mat_a, const Tensor& mat_b) 
   const bool b_is_2d = mat_b.dim() == 2;
   const bool a_row_major = mat_a.stride(-1) == 1;
   const bool b_row_major = mat_b.stride(-1) == 1;
+  const int64_t group_count = a_is_2d && b_is_2d ? offs->size(0) : (a_is_2d ? mat_b.size(0) : mat_a.size(0));
+  if (group_count < 1 || group_count >= 1024) {
+    return false;
+  }
   const int64_t M = mat_a.size(-2), K = mat_a.size(-1), N = mat_b.size(-1);
   const int64_t vector_elems = 16 / mat_a.element_size();
   if ((a_row_major ? K : M) % vector_elems != 0 || (b_row_major ? N : K) % vector_elems != 0 || N % vector_elems != 0) {
@@ -1194,7 +1199,7 @@ std::optional<c10::ScalarType> out_dtype) {
   if (scaled_mm_arch_allowed(/*sm90_only=*/true, /*sm100_only=*/true) && a_b_and_out_are_bf16) {
     return GroupedMMKernel::Cutlass;
   }
-  if (a_b_and_out_are_bf16 && sm80_grouped_mm_supported(mat_a, mat_b)) {
+  if (a_b_and_out_are_bf16 && sm80_grouped_mm_supported(mat_a, mat_b, offs)) {
     return GroupedMMKernel::Cutlass;
   }
 #elif defined(USE_ROCM_CK_GEMM)

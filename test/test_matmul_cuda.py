@@ -1443,6 +1443,27 @@ class TestMatmulCuda(InductorTestCase):
         C = torch._grouped_mm(A, B, offs=offs)
         self.assertEqual(C.float(), C_ref, atol=0.2, rtol=1.6e-2)
 
+    @unittest.skipIf(not TEST_WITH_ROCM and SM90OrLater, "the SM9x+ CUTLASS kernel rejects 1024 or more groups")
+    @parametrize("case", ["2d/3d", "2d/2d"])
+    @parametrize("groups", [1023, 1024, 1500])
+    def test_grouped_gemm_bf16_many_groups(self, device, case, groups):
+        # The SM8x CUTLASS kernel takes fewer than 1024 groups; from 1024 on the per-group fallback has to run.
+        dtype = torch.bfloat16
+        total = 2048
+        offs = torch.randint(0, total + 1, (groups,), device=device, dtype=torch.int32).sort().values
+        offs[-1] = total
+        bounds = [0, *offs.tolist()]
+        if case == "2d/2d":
+            A = torch.randn(total, 32, device=device, dtype=dtype).t()
+            B = torch.randn(total, 48, device=device, dtype=dtype)
+            C_ref = torch.stack([A[:, i:j].float() @ B[i:j].float() for i, j in pairwise(bounds)])
+        else:
+            A = torch.randn(total, 64, device=device, dtype=dtype)
+            B = torch.randn(groups, 64, 48, device=device, dtype=dtype)
+            C_ref = torch.cat([A[i:j].float() @ B[g].float() for g, (i, j) in enumerate(pairwise(bounds))])
+        C = torch._grouped_mm(A, B, offs=offs)
+        self.assertEqual(C.float(), C_ref, atol=0.2, rtol=1.6e-2)
+
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM, "requires CUDA >= 13.3 and SM9.x-SM11.x")
     @parametrize("op", ["2d/2d", "2d/3d", "3d/3d"])
     def test_grouped_gemm_cublaslt_int64_indexing(self, op):
