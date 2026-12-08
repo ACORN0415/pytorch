@@ -4,8 +4,13 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/nvrtc_stub/ATenNVRTC.h>
 #include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAFunctions.h>
+#include <c10/cuda/CUDAMacros.h>
 #include <c10/macros/Macros.h>
 #include <c10/util/irange.h>
+
+#include <array>
+#include <atomic>
 
 
 // Three warnings in Cutlass included header files
@@ -450,10 +455,24 @@ void bf16bf16_grouped_gemm_impl_sm80(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 
+  // sufficient() asks the driver for the SM count and the occupancy of this
+  // kernel, which are fixed for a device.
+  static std::array<std::atomic<int>, C10_COMPILE_TIME_MAX_GPUS>
+      threadblock_counts{};
+  auto& cached_threadblock_count =
+      threadblock_counts[c10::cuda::current_device()];
+  int threadblock_count =
+      cached_threadblock_count.load(std::memory_order_relaxed);
+  if (threadblock_count == 0) {
+    threadblock_count = Gemm::sufficient();
+    cached_threadblock_count.store(
+        threadblock_count, std::memory_order_relaxed);
+  }
+
   typename Gemm::Arguments arguments(
       problem_sizes,
       group_count,
-      Gemm::sufficient(),
+      threadblock_count,
       typename EpilogueOp::Params(1.0f),
       a_ptrs,
       b_ptrs,
