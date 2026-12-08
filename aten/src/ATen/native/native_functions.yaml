@@ -7247,6 +7247,13 @@
     CPU: _moe_checkpoint_combine_backward_cpu
     CUDA: _moe_checkpoint_combine_backward_cuda
 
+# Experiment only: the fused combine reading a stored inverse map instead of
+# reconstructing rows from checkpoints.
+- func: _moe_map_combine(Tensor expert_output, Tensor rows, Tensor probs) -> Tensor
+  variants: function
+  dispatch:
+    CUDA: _moe_map_combine_cuda
+
 # NOTE [ Sparse: autograd and API ]
 #
 #

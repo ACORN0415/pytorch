@@ -15,6 +15,7 @@
 #else
 #include <ATen/ops/_moe_checkpoint_combine_backward_native.h>
 #include <ATen/ops/_moe_checkpoint_combine_native.h>
+#include <ATen/ops/_moe_map_combine_native.h>
 #include <ATen/ops/_moe_checkpoint_permute_native.h>
 #include <ATen/ops/_moe_checkpoint_route_native.h>
 #include <ATen/ops/empty.h>
@@ -326,6 +327,59 @@ __global__ void combine_kernel(
   }
 }
 
+// combine_kernel with the rows read from a stored (tokens, top_k) int32 map.
+template <typename scalar_t, bool overlap_tokens>
+__global__ void map_combine_kernel(
+    const scalar_t* __restrict__ source,
+    const int32_t* __restrict__ rows,
+    const float* __restrict__ probs,
+    scalar_t* __restrict__ output,
+    int64_t source_stride,
+    int64_t tokens,
+    int32_t top_k,
+    int64_t hidden) {
+  const int64_t first_token = blockIdx.x * static_cast<int64_t>(kCombineTileTokens);
+  const auto tile_tokens = std::min<int64_t>(kCombineTileTokens, tokens - first_token);
+  if constexpr (overlap_tokens) {
+    if (tile_tokens == kCombineTileTokens) {
+    for (int64_t c = blockIdx.y * static_cast<int64_t>(blockDim.x) + threadIdx.x; c < hidden;
+         c += static_cast<int64_t>(gridDim.y) * blockDim.x) {
+      float acc[kCombineTileTokens] = {};
+      for (int i = 0; i < top_k; ++i) {
+        float value[kCombineTileTokens];
+#pragma unroll
+        for (int t = 0; t < kCombineTileTokens; ++t) {
+          value[t] = static_cast<float>(
+              source[static_cast<int64_t>(rows[(first_token + t) * top_k + i]) * source_stride + c]);
+        }
+#pragma unroll
+        for (int t = 0; t < kCombineTileTokens; ++t) {
+          acc[t] = fmaf(value[t], probs[(first_token + t) * top_k + i], acc[t]);
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < kCombineTileTokens; ++t) {
+        output[(first_token + t) * hidden + c] = static_cast<scalar_t>(acc[t]);
+      }
+    }
+    return;
+    }
+  }
+  for (int t = 0; t < tile_tokens; ++t) {
+    const auto token = first_token + t;
+    for (int64_t c = blockIdx.y * static_cast<int64_t>(blockDim.x) + threadIdx.x; c < hidden;
+         c += static_cast<int64_t>(gridDim.y) * blockDim.x) {
+      float acc = 0.0f;
+#pragma unroll 8
+      for (int i = 0; i < top_k; ++i) {
+        const auto row = static_cast<int64_t>(rows[token * top_k + i]);
+        acc = fmaf(static_cast<float>(source[row * source_stride + c]), probs[token * top_k + i], acc);
+      }
+      output[token * hidden + c] = static_cast<scalar_t>(acc);
+    }
+  }
+}
+
 // d expert_output[row(t, i)] = probs[t, i] * grad_output[t]. Rows are a
 // permutation of the routes, so every output row is written exactly once.
 template <typename scalar_t, typename index_t>
@@ -530,6 +584,41 @@ Tensor _moe_checkpoint_combine_cuda(
           hidden);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     });
+  });
+  return output;
+}
+
+Tensor _moe_map_combine_cuda(const Tensor& expert_output, const Tensor& rows, const Tensor& probs) {
+  TORCH_CHECK(rows.dim() == 2 && rows.scalar_type() == kInt, "rows must be a 2D int32 tensor");
+  moe_routing::check_combine(expert_output, rows, probs);
+  const c10::cuda::CUDAGuard guard(rows.device());
+  const auto map = rows.contiguous();
+  const auto weights = probs.to(kFloat).contiguous();
+  const auto tokens = map.size(0);
+  const auto top_k = map.size(1);
+  const auto hidden = expert_output.size(1);
+  auto output = at::empty({tokens, hidden}, expert_output.options());
+  if (hidden == 0 || tokens == 0) {
+    return output;
+  }
+  const auto token_tiles = (tokens + kCombineTileTokens - 1) / kCombineTileTokens;
+  const int64_t target_blocks = 4 * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  const auto column_blocks = std::clamp<int64_t>(
+      (target_blocks + token_tiles - 1) / token_tiles, 1, (hidden + kCombineThreads - 1) / kCombineThreads);
+  const dim3 grid(static_cast<unsigned>(token_tiles), static_cast<unsigned>(column_blocks));
+  AT_DISPATCH_FLOATING_TYPES_AND2(kHalf, kBFloat16, expert_output.scalar_type(), "_moe_map_combine_cuda", [&] {
+    auto kernel = token_tiles < target_blocks ? map_combine_kernel<scalar_t, true>
+                                              : map_combine_kernel<scalar_t, false>;
+    kernel<<<grid, kCombineThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        expert_output.const_data_ptr<scalar_t>(),
+        map.const_data_ptr<int32_t>(),
+        weights.const_data_ptr<float>(),
+        output.mutable_data_ptr<scalar_t>(),
+        expert_output.stride(0),
+        tokens,
+        static_cast<int32_t>(top_k),
+        hidden);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   });
   return output;
 }
