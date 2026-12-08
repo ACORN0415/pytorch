@@ -925,12 +925,21 @@ void sampled_addmm_bfloat16_cuda(
   const int64_t nnz = values.size(-1);
   const int64_t batches = nnz == 0 ? 0 : values.numel() / nnz;
   const int64_t width = mat1.size(-1);
-  const int64_t mat1_batch_stride = mat1.dim() > 2 ? mat1.size(-2) * mat1.size(-1) : 0;
-  const int64_t mat2_batch_stride = mat2.dim() > 2 ? mat2.size(-2) * mat2.size(-1) : 0;
-  // Batch dimensions are folded by a contiguous copy only when they are not
-  // already laid out one matrix after another.
-  const auto mat1_ = mat1.dim() > 2 ? mat1.expect_contiguous() : c10::MaybeOwned<Tensor>::borrowed(mat1);
-  const auto mat2_ = mat2.dim() > 2 ? mat2.expect_contiguous() : c10::MaybeOwned<Tensor>::borrowed(mat2);
+  // The kernel takes any strides within a matrix and one stride from a matrix
+  // to the next, so an operand is copied only when its batch dimensions cannot
+  // be walked with a single stride. A column-major mat2 is read in place.
+  const auto has_one_batch_stride = [](const Tensor& t) {
+    for (int64_t d = 0; d + 3 < t.dim(); d++) {
+      if (t.stride(d) != t.stride(d + 1) * t.size(d + 1)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const auto mat1_ = has_one_batch_stride(mat1) ? c10::MaybeOwned<Tensor>::borrowed(mat1) : mat1.expect_contiguous();
+  const auto mat2_ = has_one_batch_stride(mat2) ? c10::MaybeOwned<Tensor>::borrowed(mat2) : mat2.expect_contiguous();
+  const int64_t mat1_batch_stride = mat1_->dim() > 2 ? mat1_->stride(-3) : 0;
+  const int64_t mat2_batch_stride = mat2_->dim() > 2 ? mat2_->stride(-3) : 0;
   const int64_t THREADS = 256;
   const int64_t BLOCKS = (nnz + THREADS - 1) / THREADS;
   at::cuda::CUDAStream stream = at::cuda::getCurrentCUDAStream();

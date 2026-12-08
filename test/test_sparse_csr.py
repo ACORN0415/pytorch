@@ -3131,6 +3131,38 @@ class TestSparseCSRDevice(TestCase):
                 self.assertEqual(actual.to_dense(), expected)
 
     @onlyAccelerator
+    @skipCUDAIfRocm
+    @dtypes(torch.bfloat16)
+    @toleranceOverride({torch.bfloat16: tol(atol=1e-1, rtol=1.6e-2)})
+    def test_sampled_addmm_bfloat16_batched_copies(self, device, dtype):
+        # The bfloat16 kernel reads batched operands where they are: a column-major mat2 is not
+        # copied, and a row-major one above the size threshold is copied once, to column-major.
+        if torch.device(device).type != "cuda":
+            self.skipTest("bounds the allocations of the CUDA bfloat16 kernel")
+        m, n, k, nnz = 64, 4096, 2048, 8192
+        c = self.genSparseCSRTensor((2, m, n), nnz, dtype=dtype, device=device, index_dtype=torch.int64)
+        a = make_tensor((2, m, k), dtype=dtype, device=device, low=-1, high=1)
+        b = make_tensor((2, k, n), dtype=dtype, device=device, low=-1, high=1)
+        spy_c = torch.sparse_csr_tensor(c.crow_indices(), c.col_indices(), torch.ones_like(c.values()), size=c.shape)
+        expected = (a @ b) * spy_c.to_dense() + c.to_dense()
+        b_bytes = b.numel() * b.element_size()
+        for b_, max_growth in [(b.mT.contiguous().mT, b_bytes // 2), (b, 3 * b_bytes // 2)]:
+            out = c.clone()
+            torch.cuda.synchronize(device)
+            torch.cuda.reset_peak_memory_stats(device)
+            allocated = torch.cuda.memory_allocated(device)
+            torch.sparse.sampled_addmm(c, a, b_, out=out)
+            self.assertLess(torch.cuda.max_memory_allocated(device) - allocated, max_growth)
+            self.assertEqual(out.to_dense(), expected)
+
+        # Batch dimensions that cannot be walked with one stride still go through a copy.
+        c = self.genSparseCSRTensor((2, 2, 8, 16), 40, dtype=dtype, device=device, index_dtype=torch.int64)
+        a = make_tensor((2, 3, 8, 24), dtype=dtype, device=device, low=-1, high=1)[:, :2]
+        b = make_tensor((2, 3, 24, 16), dtype=dtype, device=device, low=-1, high=1)[:, :2]
+        expected = torch.sparse.sampled_addmm(c, a.contiguous(), b.contiguous())
+        self.assertEqual(torch.sparse.sampled_addmm(c, a, b).values(), expected.values())
+
+    @onlyAccelerator
     @dtypes(torch.float32, torch.float64, torch.complex64, torch.complex128)
     def test_sampled_addmm_errors(self, device, dtype):
         # test that the errors are the same for dense and sparse sampled versions
