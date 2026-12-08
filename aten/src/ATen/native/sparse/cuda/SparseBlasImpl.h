@@ -43,4 +43,12 @@ void sampled_addmm_out_sparse_csr(
     const Scalar& alpha,
     const at::sparse_csr::SparseCsrTensor& result);
 
+// bfloat16 only: reads the inputs directly and accumulates in float32.
+void sampled_addmm_out_sparse_csr_bfloat16(
+    const Tensor& mat1,
+    const Tensor& mat2,
+    const Scalar& beta,
+    const Scalar& alpha,
+    const at::sparse_csr::SparseCsrTensor& result);
+
 } // namespace at::native::sparse::impl::cuda

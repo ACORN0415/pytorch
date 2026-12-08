@@ -826,4 +826,151 @@ Tensor _sparse_csr_linear_solve(const Tensor& A, const Tensor& b, const bool lef
 }
 
 
+namespace sparse::impl::cuda {
+
+namespace {
+
+// Eight bfloat16 elements read with one load.
+struct alignas(16) BFloat16x8 {
+  uint32_t pairs[4];
+};
+
+// One thread per specified element. The row of an element is found by a binary
+// search over the compressed row indices, so empty rows need no special case.
+// The dot product is accumulated in float32 with independent partial sums.
+template <typename index_t>
+__global__ void sampled_addmm_bfloat16_cuda_kernel(
+    c10::BFloat16* values,
+    const index_t* crow_indices,
+    const index_t* col_indices,
+    const c10::BFloat16* mat1,
+    const int64_t mat1_row_stride,
+    const int64_t mat1_col_stride,
+    const c10::BFloat16* mat2,
+    const int64_t mat2_row_stride,
+    const int64_t mat2_col_stride,
+    const int64_t nrows,
+    const int64_t width,
+    const int64_t nnz,
+    const float alpha,
+    const float beta) {
+  const int64_t tid = static_cast<int64_t>(blockDim.x) * blockIdx.x + threadIdx.x;
+  if (tid >= nnz) {
+    return;
+  }
+  // The last row whose first element is at or before tid.
+  int64_t low = 0;
+  int64_t high = nrows;
+  while (high - low > 1) {
+    const int64_t middle = low + (high - low) / 2;
+    if (static_cast<int64_t>(crow_indices[middle]) <= tid) {
+      low = middle;
+    } else {
+      high = middle;
+    }
+  }
+  const c10::BFloat16* x = mat1 + low * mat1_row_stride;
+  const c10::BFloat16* y = mat2 + static_cast<int64_t>(col_indices[tid]) * mat2_col_stride;
+  float sums[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  int64_t i = 0;
+  if (mat1_col_stride == 1 && mat2_row_stride == 1 &&
+      ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y)) & 15) == 0) {
+    // Both operands are dense along the reduced dimension: read eight
+    // elements per load.
+    const BFloat16x8* x_words = reinterpret_cast<const BFloat16x8*>(x);
+    const BFloat16x8* y_words = reinterpret_cast<const BFloat16x8*>(y);
+    for (; i + 8 <= width; i += 8) {
+      const BFloat16x8 x_word = x_words[i >> 3];
+      const BFloat16x8 y_word = y_words[i >> 3];
+      for (int j = 0; j < 4; j++) {
+        const uint32_t x_pair = x_word.pairs[j];
+        const uint32_t y_pair = y_word.pairs[j];
+        sums[2 * j] += c10::detail::f32_from_bits(static_cast<uint16_t>(x_pair)) *
+            c10::detail::f32_from_bits(static_cast<uint16_t>(y_pair));
+        sums[2 * j + 1] += c10::detail::f32_from_bits(static_cast<uint16_t>(x_pair >> 16)) *
+            c10::detail::f32_from_bits(static_cast<uint16_t>(y_pair >> 16));
+      }
+    }
+  } else {
+    for (; i + 8 <= width; i += 8) {
+      for (int j = 0; j < 8; j++) {
+        sums[j] += static_cast<float>(x[(i + j) * mat1_col_stride]) *
+            static_cast<float>(y[(i + j) * mat2_row_stride]);
+      }
+    }
+  }
+  for (; i < width; i++) {
+    sums[0] += static_cast<float>(x[i * mat1_col_stride]) *
+        static_cast<float>(y[i * mat2_row_stride]);
+  }
+  const float dot = ((sums[0] + sums[1]) + (sums[2] + sums[3])) +
+      ((sums[4] + sums[5]) + (sums[6] + sums[7]));
+  values[tid] = static_cast<c10::BFloat16>(
+      alpha * dot + beta * static_cast<float>(values[tid]));
+}
+
+template <typename index_t>
+void sampled_addmm_bfloat16_cuda(
+    const Tensor& mat1,
+    const Tensor& mat2,
+    const float alpha,
+    const float beta,
+    const at::sparse_csr::SparseCsrTensor& result) {
+  const auto values = result.values();
+  const Tensor crow_indices_ = result.crow_indices();
+  const Tensor col_indices_ = result.col_indices();
+  const auto crow_indices = crow_indices_.expect_contiguous();
+  const auto col_indices = col_indices_.expect_contiguous();
+  const int64_t nrows = result.size(-2);
+  const int64_t nnz = values.size(-1);
+  const int64_t batches = nnz == 0 ? 0 : values.numel() / nnz;
+  const int64_t width = mat1.size(-1);
+  const int64_t mat1_batch_stride = mat1.dim() > 2 ? mat1.size(-2) * mat1.size(-1) : 0;
+  const int64_t mat2_batch_stride = mat2.dim() > 2 ? mat2.size(-2) * mat2.size(-1) : 0;
+  // Batch dimensions are folded by a contiguous copy only when they are not
+  // already laid out one matrix after another.
+  const auto mat1_ = mat1.dim() > 2 ? mat1.expect_contiguous() : c10::MaybeOwned<Tensor>::borrowed(mat1);
+  const auto mat2_ = mat2.dim() > 2 ? mat2.expect_contiguous() : c10::MaybeOwned<Tensor>::borrowed(mat2);
+  const int64_t THREADS = 256;
+  const int64_t BLOCKS = (nnz + THREADS - 1) / THREADS;
+  at::cuda::CUDAStream stream = at::cuda::getCurrentCUDAStream();
+  for (int64_t batch = 0; batch < batches; batch++) {
+    sampled_addmm_bfloat16_cuda_kernel<index_t><<<BLOCKS, THREADS, 0, stream>>>(
+        values.mutable_data_ptr<c10::BFloat16>() + batch * nnz,
+        crow_indices->const_data_ptr<index_t>() + batch * (nrows + 1),
+        col_indices->const_data_ptr<index_t>() + batch * nnz,
+        mat1_->const_data_ptr<c10::BFloat16>() + batch * mat1_batch_stride,
+        mat1_->stride(-2),
+        mat1_->stride(-1),
+        mat2_->const_data_ptr<c10::BFloat16>() + batch * mat2_batch_stride,
+        mat2_->stride(-2),
+        mat2_->stride(-1),
+        nrows,
+        width,
+        nnz,
+        alpha,
+        beta);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+}
+
+} // namespace
+
+void sampled_addmm_out_sparse_csr_bfloat16(
+    const Tensor& mat1,
+    const Tensor& mat2,
+    const Scalar& beta,
+    const Scalar& alpha,
+    const at::sparse_csr::SparseCsrTensor& result) {
+  AT_DISPATCH_INDEX_TYPES(
+      result.crow_indices().scalar_type(),
+      "sampled_addmm_out_sparse_csr_bfloat16",
+      [&] {
+        sampled_addmm_bfloat16_cuda<index_t>(
+            mat1, mat2, alpha.to<float>(), beta.to<float>(), result);
+      });
+}
+
+} // namespace sparse::impl::cuda
+
 } // namespace at::native

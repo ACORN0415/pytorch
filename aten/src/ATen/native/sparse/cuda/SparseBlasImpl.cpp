@@ -1478,14 +1478,12 @@ void sampled_addmm_out_sparse_csr(
   // cuSPARSE SDDMM has a native float16 kernel (with float32 accumulation) but
   // no bfloat16 kernel: cusparseSDDMM_bufferSize returns
   // CUSPARSE_STATUS_NOT_SUPPORTED for bfloat16 even on Ampere/Ada (e.g. sm_89),
-  // so this is not a compute-capability gate. Run bfloat16 in float32 -- which
-  // is already its opmath/accumulation type, so the only rounding is the
-  // bfloat16 input/output itself -- and copy the result back into the bfloat16
-  // output. float16 keeps its native cuSPARSE path below.
+  // so this is not a compute-capability gate. bfloat16 uses a kernel that reads
+  // the bfloat16 inputs directly and accumulates in float32, which is its
+  // opmath type, so no float32 copies of the inputs or of the result are made.
+  // float16 keeps its native cuSPARSE path below.
   if (C.scalar_type() == kBFloat16) {
-    Tensor C_f32 = C.to(kFloat);
-    sampled_addmm_out_sparse_csr(A.to(kFloat), B.to(kFloat), beta, alpha, C_f32);
-    C.values().copy_(C_f32.values());
+    sampled_addmm_out_sparse_csr_bfloat16(A, B, beta, alpha, C);
     return;
   }
 

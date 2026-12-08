@@ -3078,6 +3078,38 @@ class TestSparseCSRDevice(TestCase):
             run_test(c, a, b)
 
     @onlyAccelerator
+    @skipCUDAIfRocm
+    @dtypes(torch.bfloat16)
+    def test_sampled_addmm_bfloat16_layouts(self, device, dtype):
+        # The CUDA bfloat16 kernel reads eight elements per load when both operands are
+        # dense and aligned along the reduced dimension, and one element per load otherwise.
+        # Widths of at least 8 are needed to reach the first case.
+        def layouts(a, b):
+            yield a, b
+            # mat2 as the transpose of a row-major matrix, e.g. queries @ keys.mT
+            yield a, b.mT.contiguous().mT
+            yield a.mT.contiguous().mT, b
+            # dense along the reduced dimension, but not aligned to the wide load
+            a_shifted = torch.zeros(a.shape[0], a.shape[1] + 1, dtype=dtype, device=device)[:, 1:]
+            b_shifted = torch.zeros(b.shape[1], b.shape[0] + 1, dtype=dtype, device=device)[:, 1:]
+            yield a_shifted.copy_(a), b_shifted.copy_(b.mT).mT
+            a_strided = torch.zeros(a.shape[0], 2 * a.shape[1], dtype=dtype, device=device)[:, ::2]
+            yield a_strided.copy_(a), b
+
+        for index_dtype, (m, n, k) in itertools.product(
+                [torch.int32, torch.int64], [(7, 9, 8), (16, 5, 24), (9, 33, 37), (40, 40, 128)]):
+            c = self.genSparseCSRTensor((m, n), random.randint(1, m * n), dtype=dtype, device=device,
+                                        index_dtype=index_dtype)
+            a = make_tensor((m, k), dtype=dtype, device=device, low=-1, high=1)
+            b = make_tensor((k, n), dtype=dtype, device=device, low=-1, high=1)
+            expected = torch.sparse.sampled_addmm(c.double(), a.double(), b.double(), alpha=0.75, beta=0.5)
+            for a_, b_ in layouts(a, b):
+                out = c.clone()
+                torch.sparse.sampled_addmm(c, a_, b_, alpha=0.75, beta=0.5, out=out)
+                self.assertEqual(out.crow_indices().dtype, index_dtype)
+                self.assertEqual(out.values().double(), expected.values(), atol=2e-2, rtol=1.6e-2)
+
+    @onlyAccelerator
     @dtypes(torch.float32, torch.float64, torch.complex64, torch.complex128)
     def test_sampled_addmm_errors(self, device, dtype):
         # test that the errors are the same for dense and sparse sampled versions
