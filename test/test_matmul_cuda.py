@@ -1464,6 +1464,45 @@ class TestMatmulCuda(InductorTestCase):
         C = torch._grouped_mm(A, B, offs=offs)
         self.assertEqual(C.float(), C_ref, atol=0.2, rtol=1.6e-2)
 
+    @parametrize("case", ["2d/3d", "2d/2d"])
+    @parametrize("boundary", ["inner_dim", "tiles"])
+    def test_grouped_gemm_bf16_sm8x_kernel_selection(self, device, case, boundary):
+        # On SM8x an output of fewer than 96 tiles of 128 x 128 (per group in 2d/2d) with an inner
+        # dimension of at least 512 per group keeps the per-group fallback, other inputs take the
+        # CUTLASS kernel. Both sides of each bound have to give the right result, and on SM8x the
+        # fallback is recognized by the aten::mm calls it makes.
+        dtype = torch.bfloat16
+        groups = 2
+        # (M, K, N) of the kernel problem and whether the fallback is expected
+        if boundary == "inner_dim":
+            shapes = [(256, 512 * groups, 128, True), (256, 512 * groups - 8, 128, False)]
+        else:
+            shapes = [(95 * 128, 512 * groups, 128, True), (95 * 128 + 8, 512 * groups, 128, False)]
+        sm8x_kernel_available = (
+            not TEST_WITH_ROCM
+            and not IS_WINDOWS
+            and torch.cuda.get_device_capability(device)[0] == 8
+        )
+        for M, K, N, expect_fallback in shapes:
+            with self.subTest(M=M, K=K, N=N):
+                total = K if case == "2d/2d" else M
+                offs = torch.tensor([total // 3 + 1, total], device=device, dtype=torch.int32)
+                bounds = [0, *offs.tolist()]
+                if case == "2d/2d":
+                    A = torch.randn(total, M, device=device, dtype=dtype).t()
+                    B = torch.randn(total, N, device=device, dtype=dtype) / K**0.5
+                    C_ref = torch.stack([A[:, i:j].float() @ B[i:j].float() for i, j in pairwise(bounds)])
+                else:
+                    A = torch.randn(total, K, device=device, dtype=dtype)
+                    B = torch.randn(groups, K, N, device=device, dtype=dtype) / K**0.5
+                    C_ref = torch.cat([A[i:j].float() @ B[g].float() for g, (i, j) in enumerate(pairwise(bounds))])
+                with profile(activities=[ProfilerActivity.CPU]) as prof:
+                    C = torch._grouped_mm(A, B, offs=offs)
+                self.assertEqual(C.float(), C_ref, atol=0.2, rtol=1.6e-2)
+                if sm8x_kernel_available:
+                    used_fallback = any(evt.key == "aten::mm" for evt in prof.key_averages())
+                    self.assertEqual(used_fallback, expect_fallback)
+
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM, "requires CUDA >= 13.3 and SM9.x-SM11.x")
     @parametrize("op", ["2d/2d", "2d/3d", "3d/3d"])
     def test_grouped_gemm_cublaslt_int64_indexing(self, op):

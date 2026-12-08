@@ -1150,6 +1150,21 @@ enum class GroupedMMKernel { Fallback, CublasLt, Cutlass, CkTile, Ck };
 // past the end of a row. It packs its arguments with one thread per group in a
 // single block, so it takes fewer than 1024 groups. Other inputs keep the
 // per-group fallback, which accepts them.
+//
+// The kernel computes one 128 x 128 tile of the output per thread block. While
+// the output has fewer tiles than the device has SMs, its time does not depend
+// on the number of rows and grows with the length of the inner dimension, and
+// cuBLAS, which the fallback calls once per group, is faster when that
+// dimension is long. Such inputs keep the fallback: fewer than
+// sm80_grouped_mm_min_tiles tiles (of the whole output for 2D x 3D, of one
+// group for 2D x 2D) and an inner dimension of at least
+// sm80_grouped_mm_max_k_per_group per group. The offsets are not read, so rows
+// that all fall into one group are not told apart from rows spread evenly.
+// The values come from an RTX 4090 (128 SMs) and an RTX 3080 (68 SMs). On the
+// RTX 4090 bounds of 256 and 512 per group measured alike and bounds of 48 to
+// 96 tiles did too. 256 moves inputs to the fallback that the kernel ran in
+// 0.08x of the time on the RTX 3080; with 512 the kernel loses no input there
+// that it ran in less than 0.80x.
 static bool sm80_grouped_mm_supported(const Tensor& mat_a, const Tensor& mat_b, const std::optional<at::Tensor>& offs) {
 #if defined(_WIN32) || !defined(CUDA_VERSION)
   return false;
@@ -1167,6 +1182,14 @@ static bool sm80_grouped_mm_supported(const Tensor& mat_a, const Tensor& mat_b, 
     return false;
   }
   const int64_t M = mat_a.size(-2), K = mat_a.size(-1), N = mat_b.size(-1);
+  constexpr int64_t sm80_grouped_mm_tile_size = 128;
+  constexpr int64_t sm80_grouped_mm_min_tiles = 96;
+  constexpr int64_t sm80_grouped_mm_max_k_per_group = 512;
+  const int64_t tiles = ((M + sm80_grouped_mm_tile_size - 1) / sm80_grouped_mm_tile_size) *
+      ((N + sm80_grouped_mm_tile_size - 1) / sm80_grouped_mm_tile_size);
+  if (tiles < sm80_grouped_mm_min_tiles && K >= sm80_grouped_mm_max_k_per_group * group_count) {
+    return false;
+  }
   const int64_t vector_elems = 16 / mat_a.element_size();
   if ((a_row_major ? K : M) % vector_elems != 0 || (b_row_major ? N : K) % vector_elems != 0 || N % vector_elems != 0) {
     return false;
