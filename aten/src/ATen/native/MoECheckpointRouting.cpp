@@ -65,20 +65,30 @@ std::tuple<Tensor, Tensor> _moe_checkpoint_route_cpu(
   const auto top_k = expert_ids.size(1);
   const auto windows = moe_routing::num_windows(tokens, window_tokens);
   auto offsets = at::empty({num_experts}, expert_ids.options().dtype(kInt));
-  auto checkpoints =
-      at::empty({windows - 1, num_experts}, expert_ids.options().dtype(kUInt16));
+  auto checkpoints = at::empty(
+      {moe_routing::checkpoint_rows(tokens, window_tokens), num_experts}, expert_ids.options().dtype(kUInt16));
   AT_DISPATCH_INDEX_TYPES(expert_ids.scalar_type(), "_moe_checkpoint_route_cpu", [&] {
     const auto ids = expert_ids.contiguous();
     const auto* id = ids.const_data_ptr<index_t>();
     auto* checkpoint = checkpoints.mutable_data_ptr<uint16_t>();
     std::vector<int32_t> running(num_experts, 0);
+    std::vector<int32_t> before(num_experts, 0);
     const auto window_routes = window_tokens * top_k;
+    const auto group = moe_routing::kSegmentTokens / window_tokens;
     for (const auto i : c10::irange(ids.numel())) {
       if (i > 0 && i % window_routes == 0) {
         const auto window = i / window_routes;
+        if (window % group == 0) {
+          auto* base = checkpoint + (windows - 1 + 2 * (window / group - 1)) * num_experts;
+          for (const auto e : c10::irange(num_experts)) {
+            base[e] = static_cast<uint16_t>(running[e] & 0xffff);
+            base[num_experts + e] = static_cast<uint16_t>(running[e] >> 16);
+          }
+          before = running;
+        }
         for (const auto e : c10::irange(num_experts)) {
           checkpoint[(window - 1) * num_experts + e] =
-              static_cast<uint16_t>(running[e]);
+              static_cast<uint16_t>(running[e] - before[e]);
         }
       }
       TORCH_CHECK(id[i] >= 0 && id[i] < num_experts, "expert id ", id[i], " is out of range for ", num_experts, " experts");

@@ -9302,9 +9302,11 @@ def meta_moe_checkpoint_route(
 ) -> tuple[Tensor, Tensor]:
     torch._check(expert_ids.dim() == 2, lambda: "expert_ids must be 2D (tokens, top_k)")
     windows = (expert_ids.shape[0] + window_tokens - 1) // window_tokens
+    segments = (expert_ids.shape[0] + 65535) // 65536
+    rows = windows - 1 + 2 * (segments - 1)
     return (
         expert_ids.new_empty(num_experts, dtype=torch.int32),
-        expert_ids.new_empty((windows - 1, num_experts), dtype=torch.uint16),
+        expert_ids.new_empty((rows, num_experts), dtype=torch.uint16),
     )
 
 

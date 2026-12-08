@@ -72,29 +72,48 @@ __global__ void window_counts_kernel(
   }
 }
 
-// Running sum of one expert's window counts; adds the total to its end count.
+// Running sum of one expert's window counts, restarted every `group` windows;
+// the count before each later segment goes to the base rows and the total to
+// the expert's end count. `group` is a multiple of the chunk, so a segment's
+// last boundary is the last live thread of a chunk.
 __global__ void scan_checkpoints_kernel(
     uint16_t* __restrict__ checkpoints,
     int32_t* __restrict__ ends,
     int32_t experts,
-    int64_t boundaries) {
+    int64_t boundaries,
+    int64_t group) {
   __shared__ typename BlockScan::TempStorage storage;
   const int expert = blockIdx.x;
+  const auto chunk_size = std::min<int64_t>(kThreads, group);
+  uint16_t* bases = checkpoints + boundaries * experts;
+  int32_t before = 0;
   int32_t carry = 0;
-  for (int64_t chunk = 0; chunk < boundaries; chunk += kThreads) {
+  for (int64_t chunk = 0; chunk < boundaries; chunk += chunk_size) {
     const auto w = chunk + threadIdx.x;
+    const bool live = threadIdx.x < chunk_size && w < boundaries;
     const auto address = w * experts + expert;
-    int32_t value = w < boundaries ? checkpoints[address] : 0;
+    int32_t value = live ? checkpoints[address] : 0;
     int32_t total;
     BlockScan(storage).InclusiveSum(value, value, total);
     __syncthreads();
-    if (w < boundaries) {
-      checkpoints[address] = static_cast<uint16_t>(carry + value);
+    if (live) {
+      const bool closes = (w + 1) % group == 0;
+      checkpoints[address] = closes ? 0 : static_cast<uint16_t>(carry + value);
+      if (closes) {
+        const auto count = before + carry + value;
+        uint16_t* base = bases + 2 * ((w + 1) / group - 1) * experts + expert;
+        base[0] = static_cast<uint16_t>(count & 0xffff);
+        base[experts] = static_cast<uint16_t>(count >> 16);
+      }
     }
     carry += total;
+    if ((chunk + chunk_size) % group == 0) {
+      before += carry;
+      carry = 0;
+    }
   }
   if (threadIdx.x == 0) {
-    ends[expert] += carry;
+    ends[expert] += before + carry;
   }
 }
 
@@ -109,8 +128,8 @@ __global__ void scan_ends_kernel(int32_t* __restrict__ ends, int32_t experts) {
 
 // Reconstructs the expert-major row of every route in
 // [tile_start, tile_start + tile_routes) into rows[] (shared memory):
-// expert start + window checkpoint + recount of the window prefix before the
-// tile + stable rank within the tile. base[] is shared scratch for experts and
+// expert start + segment base + window checkpoint + recount of the window
+// prefix before the tile + stable rank within the tile. base[] is shared scratch for experts and
 // warp_base[] holds one row of experts per warp.
 template <typename index_t>
 __device__ void tile_rows(
@@ -120,17 +139,22 @@ __device__ void tile_rows(
     int64_t routes,
     int32_t experts,
     int64_t window_routes,
+    int64_t segment_routes,
     int64_t tile_start,
     int32_t tile_routes,
     int32_t* base,
     int32_t* warp_base,
     int32_t* rows) {
   const auto window = tile_start / window_routes;
+  const auto token_segment = tile_start / segment_routes;
+  const auto base_row = (routes + window_routes - 1) / window_routes - 1 + 2 * std::max<int64_t>(token_segment - 1, 0);
+  const uint16_t* bases = checkpoints + base_row * experts;
   const int warps = blockDim.x / C10_WARP_SIZE;
   const int warp = threadIdx.x / C10_WARP_SIZE;
   for (int e = threadIdx.x; e < experts; e += blockDim.x) {
     base[e] = (e > 0 ? ends[e - 1] : 0) +
-        (window > 0 ? checkpoints[(window - 1) * experts + e] : 0);
+        (window > 0 ? checkpoints[(window - 1) * experts + e] : 0) +
+        (token_segment > 0 ? bases[e] | static_cast<int32_t>(bases[experts + e]) << 16 : 0);
   }
   for (int e = threadIdx.x; e < warps * experts; e += blockDim.x) {
     warp_base[e] = 0;
@@ -222,7 +246,9 @@ __global__ void permute_kernel(
   __shared__ int32_t warp_base[kThreads / C10_WARP_SIZE * moe_routing::kMaxExperts];
   __shared__ int32_t rows[kMaxTileRoutes];
   const int64_t tile_start = blockIdx.x * static_cast<int64_t>(tile_routes);
-  tile_rows(ids, checkpoints, ends, routes, experts, window_routes, tile_start, tile_routes, base, warp_base, rows);
+  tile_rows(
+      ids, checkpoints, ends, routes, experts, window_routes, moe_routing::kSegmentTokens * top_k, tile_start,
+      tile_routes, base, warp_base, rows);
   const auto count = std::min<int64_t>(tile_routes, routes - tile_start);
   for (int j = threadIdx.x; j < count; j += blockDim.x) {
     const auto i = tile_start + j;
@@ -254,8 +280,8 @@ __global__ void combine_kernel(
   const int32_t tile_routes = kCombineTileTokens * top_k;
   const int64_t first_token = blockIdx.x * static_cast<int64_t>(kCombineTileTokens);
   tile_rows(
-      ids, checkpoints, ends, tokens * top_k, experts, window_routes, first_token * top_k, tile_routes, base,
-      warp_base, rows);
+      ids, checkpoints, ends, tokens * top_k, experts, window_routes, moe_routing::kSegmentTokens * top_k,
+      first_token * top_k, tile_routes, base, warp_base, rows);
   const auto tile_tokens = std::min<int64_t>(kCombineTileTokens, tokens - first_token);
   if constexpr (overlap_tokens) {
     if (tile_tokens == kCombineTileTokens) {
@@ -320,8 +346,8 @@ __global__ void combine_backward_input_kernel(
   __shared__ int32_t rows[kCombineTileTokens * moe_routing::kMaxTopK];
   const int64_t first_token = blockIdx.x * static_cast<int64_t>(kCombineTileTokens);
   tile_rows(
-      ids, checkpoints, ends, tokens * top_k, experts, window_routes, first_token * top_k,
-      kCombineTileTokens * top_k, base, warp_base, rows);
+      ids, checkpoints, ends, tokens * top_k, experts, window_routes, moe_routing::kSegmentTokens * top_k,
+      first_token * top_k, kCombineTileTokens * top_k, base, warp_base, rows);
   const auto tile_tokens = std::min<int64_t>(kCombineTileTokens, tokens - first_token);
   for (int t = 0; t < tile_tokens; ++t) {
     const auto token = first_token + t;
@@ -357,8 +383,8 @@ __global__ void combine_backward_probs_kernel(
   __shared__ int32_t rows[kCombineTileTokens * moe_routing::kMaxTopK];
   const int64_t first_token = blockIdx.x * static_cast<int64_t>(kCombineTileTokens);
   tile_rows(
-      ids, checkpoints, ends, tokens * top_k, experts, window_routes, first_token * top_k,
-      kCombineTileTokens * top_k, base, warp_base, rows);
+      ids, checkpoints, ends, tokens * top_k, experts, window_routes, moe_routing::kSegmentTokens * top_k,
+      first_token * top_k, kCombineTileTokens * top_k, base, warp_base, rows);
   const auto tile_routes = std::min<int64_t>(kCombineTileTokens, tokens - first_token) * top_k;
   const int warps = blockDim.x / C10_WARP_SIZE;
   const int lane = threadIdx.x % C10_WARP_SIZE;
@@ -390,7 +416,8 @@ std::tuple<Tensor, Tensor> _moe_checkpoint_route_cuda(
   const auto windows = moe_routing::num_windows(ids.size(0), window_tokens);
   const auto window_routes = window_tokens * ids.size(1);
   auto offsets = at::empty({num_experts}, ids.options().dtype(kInt));
-  auto checkpoints = at::empty({windows - 1, num_experts}, ids.options().dtype(kUInt16));
+  auto checkpoints =
+      at::empty({moe_routing::checkpoint_rows(ids.size(0), window_tokens), num_experts}, ids.options().dtype(kUInt16));
   const auto stream = at::cuda::getCurrentCUDAStream();
   const auto experts = static_cast<int32_t>(num_experts);
   AT_DISPATCH_INDEX_TYPES(ids.scalar_type(), "_moe_checkpoint_route_cuda", [&] {
@@ -406,7 +433,11 @@ std::tuple<Tensor, Tensor> _moe_checkpoint_route_cuda(
   });
   if (windows > 1) {
     scan_checkpoints_kernel<<<experts, kThreads, 0, stream>>>(
-        checkpoints.mutable_data_ptr<uint16_t>(), offsets.mutable_data_ptr<int32_t>(), experts, windows - 1);
+        checkpoints.mutable_data_ptr<uint16_t>(),
+        offsets.mutable_data_ptr<int32_t>(),
+        experts,
+        windows - 1,
+        moe_routing::kSegmentTokens / window_tokens);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   scan_ends_kernel<<<1, kThreads, 0, stream>>>(offsets.mutable_data_ptr<int32_t>(), experts);

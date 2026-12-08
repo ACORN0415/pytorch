@@ -8,12 +8,21 @@
 
 namespace at::native::moe_routing {
 
-constexpr int64_t kMaxTokens = 65536;
+// Running counts are uint16 and restart every kSegmentTokens tokens. The
+// count before each later segment is an int32 stored as two uint16 rows (low,
+// high) after the window rows of the checkpoints.
+constexpr int64_t kSegmentTokens = 65536;
+constexpr int64_t kMaxTokens = 1 << 24;
 constexpr int64_t kMaxExperts = 256;
 constexpr int64_t kMaxTopK = 32;
 
 inline int64_t num_windows(int64_t tokens, int64_t window_tokens) {
   return (tokens + window_tokens - 1) / window_tokens;
+}
+
+inline int64_t checkpoint_rows(int64_t tokens, int64_t window_tokens) {
+  const auto segments = (tokens + kSegmentTokens - 1) / kSegmentTokens;
+  return num_windows(tokens, window_tokens) - 1 + 2 * (segments - 1);
 }
 
 inline void check_expert_ids(
@@ -67,12 +76,12 @@ inline void check_route(
       offsets.scalar_type() == kInt,
       "offsets must be int32, got ",
       offsets.scalar_type());
-  const auto windows = num_windows(expert_ids.size(0), window_tokens);
+  const auto rows = checkpoint_rows(expert_ids.size(0), window_tokens);
   TORCH_CHECK(
-      checkpoints.dim() == 2 && checkpoints.size(0) == windows - 1 &&
+      checkpoints.dim() == 2 && checkpoints.size(0) == rows &&
           checkpoints.size(1) == offsets.numel(),
       "checkpoints must have shape (",
-      windows - 1,
+      rows,
       ", ",
       offsets.numel(),
       "), got ",

@@ -10,7 +10,9 @@ Instead of materializing both permutations, a checkpoint route stores only
 * ``offsets``: the inclusive cumulative token count of every expert (``int32``,
   directly usable as ``offs`` of :func:`torch.nn.functional.grouped_mm`), and
 * ``checkpoints``: every expert's running assignment count at each internal
-  boundary of a fixed ``window_tokens`` window (``uint16``).
+  boundary of a fixed ``window_tokens`` window (``uint16``). The count restarts
+  every 65,536 tokens; for longer inputs the count before each later segment
+  follows as two extra rows (low and high 16 bits).
 
 Both maps are reconstructed on demand from the router's own expert IDs: a
 lookup tile adds its window checkpoint, a recount of the window prefix before
@@ -19,8 +21,8 @@ this reconstruction inside the ordered weighted reduction and never writes the
 inverse map.
 
 For ``T`` tokens, ``E`` experts and window ``W`` the route occupies
-``2 * E * (ceil(T / W) - 1) + 4 * E`` bytes, compared with ``8 * T * top_k``
-bytes for explicit gather and scatter maps.
+``2 * E * (ceil(T / W) - 1) + 4 * E * ceil(T / 65536)`` bytes, compared with
+``8 * T * top_k`` bytes for explicit gather and scatter maps.
 """
 
 from typing import NamedTuple
@@ -41,6 +43,9 @@ class CheckpointRoute(NamedTuple):
     offsets: Tensor
     checkpoints: Tensor
     window_tokens: int
+
+
+_SEGMENT_TOKENS = 65536
 
 
 def _num_windows(tokens: int, window_tokens: int) -> int:
@@ -64,7 +69,12 @@ def _reference_route(
     ).view(windows, num_experts)
     running = counts.cumsum(0)
     offsets = running[-1].cumsum(0).to(torch.int32)
-    checkpoints = running[:-1].to(torch.int32).to(torch.uint16)
+    group = _SEGMENT_TOKENS // window_tokens
+    bases = running[group - 1 : windows - 1 : group]
+    before = torch.cat([torch.zeros_like(running[:1]), bases]).repeat_interleave(group, 0)
+    restarted = running[:-1] - before[1:windows]
+    halves = torch.stack([bases & 0xFFFF, bases >> 16], 1).view(-1, num_experts)
+    checkpoints = torch.cat([restarted, halves]).to(torch.int32).to(torch.uint16)
     return offsets, checkpoints
 
 
@@ -112,7 +122,7 @@ def checkpoint_route(
     Args:
         expert_ids: ``(tokens, top_k)`` ``int32`` or ``int64`` expert IDs in
             ``[0, num_experts)``. Each token must select distinct experts.
-            Up to 65,536 tokens, 256 experts and ``top_k <= 32`` are supported.
+            Up to 16,777,216 tokens, 256 experts and ``top_k <= 32`` are supported.
         num_experts: number of experts.
         window_tokens: tokens per checkpoint window, one of 32, 64, 128, 256
             or 512. Larger windows store less and recount more per lookup.

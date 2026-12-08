@@ -92,6 +92,27 @@ class TestMoECheckpointRouting(TestCase):
         route = self._check_route(ids, 4, 512)
         self.assertEqual(route.offsets.tolist(), [65536] * 4)
 
+    @parametrize("window_tokens", [32, 512])
+    def test_more_than_one_segment(self, device, window_tokens):
+        for tokens in (65537, 131072, 200000):
+            with self.subTest(tokens=tokens):
+                ids = _router_ids(tokens, 8, 2, device=device, clustered=True)
+                route = self._check_route(ids, 8, window_tokens)
+                windows = (tokens + window_tokens - 1) // window_tokens
+                segments = (tokens + 65535) // 65536
+                self.assertEqual(route.checkpoints.shape[0], windows - 1 + 2 * (segments - 1))
+                probs = torch.rand(tokens, 2, device=device)
+                expert_output = torch.randn(tokens * 2, 3, device=device)
+                self.assertEqual(
+                    checkpoint_combine(expert_output, ids, probs, route),
+                    _reference_combine(expert_output, ids, probs),
+                )
+
+    def test_one_expert_across_segments(self, device):
+        ids = torch.zeros(140000, 1, dtype=torch.int32, device=device)
+        route = self._check_route(ids, 4, 512)
+        self.assertEqual(route.offsets.tolist(), [140000] * 4)
+
     def test_metadata_size(self, device):
         ids = _router_ids(2048, 32, 8, device=device)
         route = checkpoint_route(ids, 32, window_tokens=512)
