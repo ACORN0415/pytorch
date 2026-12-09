@@ -1150,21 +1150,6 @@ enum class GroupedMMKernel { Fallback, CublasLt, Cutlass, CkTile, Ck };
 // past the end of a row. It packs its arguments with one thread per group in a
 // single block, so it takes fewer than 1024 groups. Other inputs keep the
 // per-group fallback, which accepts them.
-//
-// The kernel computes one 128 x 128 tile of the output per thread block. While
-// the output has fewer tiles than the device has SMs, its time does not depend
-// on the number of rows and grows with the length of the inner dimension, and
-// cuBLAS, which the fallback calls once per group, is faster when that
-// dimension is long. Such inputs keep the fallback: fewer than
-// sm80_grouped_mm_min_tiles tiles (of the whole output for 2D x 3D, of one
-// group for 2D x 2D) and an inner dimension of at least
-// sm80_grouped_mm_max_k_per_group per group. The offsets are not read, so rows
-// that all fall into one group are not told apart from rows spread evenly.
-// The values come from an RTX 4090 (128 SMs) and an RTX 3080 (68 SMs). On the
-// RTX 4090 bounds of 256 and 512 per group measured alike and bounds of 48 to
-// 96 tiles did too. 256 moves inputs to the fallback that the kernel ran in
-// 0.08x of the time on the RTX 3080; with 512 the kernel loses no input there
-// that it ran in less than 0.80x.
 static bool sm80_grouped_mm_supported(const Tensor& mat_a, const Tensor& mat_b, const std::optional<at::Tensor>& offs) {
 #if defined(_WIN32) || !defined(CUDA_VERSION)
   return false;
@@ -1182,14 +1167,6 @@ static bool sm80_grouped_mm_supported(const Tensor& mat_a, const Tensor& mat_b, 
     return false;
   }
   const int64_t M = mat_a.size(-2), K = mat_a.size(-1), N = mat_b.size(-1);
-  constexpr int64_t sm80_grouped_mm_tile_size = 128;
-  constexpr int64_t sm80_grouped_mm_min_tiles = 96;
-  constexpr int64_t sm80_grouped_mm_max_k_per_group = 512;
-  const int64_t tiles = ((M + sm80_grouped_mm_tile_size - 1) / sm80_grouped_mm_tile_size) *
-      ((N + sm80_grouped_mm_tile_size - 1) / sm80_grouped_mm_tile_size);
-  if (tiles < sm80_grouped_mm_min_tiles && K >= sm80_grouped_mm_max_k_per_group * group_count) {
-    return false;
-  }
   const int64_t vector_elems = 16 / mat_a.element_size();
   if ((a_row_major ? K : M) % vector_elems != 0 || (b_row_major ? N : K) % vector_elems != 0 || N % vector_elems != 0) {
     return false;
@@ -1202,6 +1179,51 @@ static bool sm80_grouped_mm_supported(const Tensor& mat_a, const Tensor& mat_b, 
   }
   return false;
 #endif
+}
+
+// A thread block of the SM8x CUTLASS kernel computes one tile of the output
+// and stays on one SM. While the output has fewer tiles than the device has
+// SMs, the time of the kernel does not depend on the number of rows and grows
+// with the longest inner dimension of a group, and cuBLAS, which the fallback
+// calls once per group, is faster when that dimension is long and the groups
+// are few. Such inputs keep the fallback: fewer than sm80_grouped_mm_min_tiles
+// tiles of 128 x 128 (of the whole output for 2D x 3D, of one group for
+// 2D x 2D) and an inner dimension of at least sm80_grouped_mm_min_k_per_group
+// per group. In 2D x 2D that dimension is the number of rows of a group, so
+// rows that all fall into one group and rows spread evenly have the same
+// shapes. For these shapes only, the offsets, which the fallback reads anyway,
+// are read here, and the fallback runs when some group has at least
+// sm80_grouped_mm_max_k_per_used_group rows per group with rows. `offs` then
+// becomes the host copy for the fallback to reuse. Other shapes take the
+// kernel without a host sync. The values come from an RTX 4090 (128 SMs).
+static bool sm80_grouped_mm_prefers_fallback(const Tensor& mat_a, const Tensor& mat_b, std::optional<at::Tensor>& offs) {
+  const auto* properties = at::cuda::getCurrentDeviceProperties();
+  if (properties == nullptr || properties->major != 8 || !offs.has_value()) {
+    return false;
+  }
+  constexpr int64_t sm80_grouped_mm_min_tiles = 24;
+  constexpr int64_t sm80_grouped_mm_min_k_per_group = 512;
+  constexpr int64_t sm80_grouped_mm_max_k_per_used_group = 1024;
+  const int64_t M = mat_a.size(-2), K = mat_a.size(-1), N = mat_b.size(-1);
+  const int64_t group_count = offs->size(0);
+  if (((M + 127) / 128) * ((N + 127) / 128) >= sm80_grouped_mm_min_tiles || K < sm80_grouped_mm_min_k_per_group * group_count) {
+    return false;
+  }
+  if (mat_b.dim() == 3) {
+    return true;
+  }
+  offs = offs->cpu();
+  const int32_t* ends = offs->const_data_ptr<int32_t>();
+  int64_t used_groups = 0, longest_k = 0;
+  int32_t start = 0;
+  for (int64_t group = 0; group < group_count; start = ends[group++]) {
+    const int64_t k = ends[group] - start;
+    if (k > 0) {
+      used_groups++;
+      longest_k = std::max(longest_k, k);
+    }
+  }
+  return longest_k >= sm80_grouped_mm_max_k_per_used_group * used_groups;
 }
 #endif
 
@@ -1265,10 +1287,16 @@ Tensor& out) {
       return;
 #endif
 #ifndef USE_ROCM
-    case GroupedMMKernel::Cutlass:
-      // fast path, no d2h sync needed
-      at::cuda::detail::bf16bf16_grouped_mm(mat_a, mat_b, offs, bias, out);
+    case GroupedMMKernel::Cutlass: {
+      // fast path, no d2h sync needed outside the shapes sm80_grouped_mm_prefers_fallback reads the offsets for
+      std::optional<at::Tensor> offs_or_host_copy = offs;
+      if (sm80_grouped_mm_prefers_fallback(mat_a, mat_b, offs_or_host_copy)) {
+        _grouped_mm_fallback(mat_a, mat_b, offs_or_host_copy, bias, out_dtype, out);
+      } else {
+        at::cuda::detail::bf16bf16_grouped_mm(mat_a, mat_b, offs, bias, out);
+      }
       return;
+    }
 #elif defined(USE_ROCM_CK_GEMM)
     case GroupedMMKernel::CkTile:
       at::hip::detail::group_gemm_ck_tile(mat_a, mat_b, offs, bias, out);

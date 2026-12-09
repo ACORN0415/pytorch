@@ -352,8 +352,10 @@ __global__ void zero_groups_without_k(
 }
 
 // SM8x has no TMA, so this uses the CUTLASS 2.x grouped GEMM, which schedules
-// the tiles of all groups on the device from one launch.
-template <bool a_row_major, bool b_row_major>
+// the tiles of all groups on the device from one launch. A thread block
+// computes one tile of the output and stays on one SM, so an output of few
+// tiles leaves most SMs idle; small_tile quarters the tile.
+template <bool a_row_major, bool b_row_major, bool small_tile>
 void bf16bf16_grouped_gemm_impl_sm80(
     at::Tensor mat_a, // bf16
     at::Tensor mat_b, // bf16
@@ -389,12 +391,18 @@ void bf16bf16_grouped_gemm_impl_sm80(
       float,
       cutlass::arch::OpClassTensorOp,
       cutlass::arch::Sm80,
-      cutlass::gemm::GemmShape<128, 128, 32>,
-      cutlass::gemm::GemmShape<64, 64, 32>,
+      cute::conditional_t<
+          small_tile,
+          cutlass::gemm::GemmShape<64, 64, 32>,
+          cutlass::gemm::GemmShape<128, 128, 32>>,
+      cute::conditional_t<
+          small_tile,
+          cutlass::gemm::GemmShape<32, 32, 32>,
+          cutlass::gemm::GemmShape<64, 64, 32>>,
       cutlass::gemm::GemmShape<16, 8, 16>,
       EpilogueOp,
       cutlass::gemm::threadblock::GemmBatchedIdentityThreadblockSwizzle,
-      4,
+      small_tile ? 6 : 4,
       cutlass::gemm::kernel::GroupScheduleMode::kDeviceOnly>::GemmKernel;
   using Gemm = cutlass::gemm::device::GemmGrouped<GemmKernel>;
   // prepare_grouped_gemm_data writes cute strides; this one holds only the
@@ -567,8 +575,20 @@ void dispatch_bf16_grouped_kernel_on_tile_size(
     // sm80_grouped_mm_supported never selects two column-major inputs, so that
     // kernel is not instantiated.
     if constexpr (a_row_major || b_row_major) {
-      bf16bf16_grouped_gemm_impl_sm80<a_row_major, b_row_major>(
-          mat_a, mat_b, offs, out);
+      // The number of 128 x 128 tiles of the whole output for 2D x 3D and of
+      // one group for 2D x 2D, which is the least the larger tile can give.
+      // On an RTX 4090 (128 SMs) the 64 x 64 tile took 0.3x to 0.9x of the
+      // time below 128 tiles and 0.9x to 1.1x from 256 tiles on.
+      constexpr int64_t sm80_small_tile_max_tiles = 192;
+      const int64_t tiles =
+          ((mat_a.size(-2) + 127) / 128) * ((mat_b.size(-1) + 127) / 128);
+      if (tiles < sm80_small_tile_max_tiles) {
+        bf16bf16_grouped_gemm_impl_sm80<a_row_major, b_row_major, true>(
+            mat_a, mat_b, offs, out);
+      } else {
+        bf16bf16_grouped_gemm_impl_sm80<a_row_major, b_row_major, false>(
+            mat_a, mat_b, offs, out);
+      }
       return;
     } else {
       TORCH_INTERNAL_ASSERT(

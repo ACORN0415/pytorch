@@ -1503,28 +1503,32 @@ class TestMatmulCuda(InductorTestCase):
         self.assertEqual(C.float(), C_ref, atol=0.2, rtol=1.6e-2)
 
     @parametrize("case", ["2d/3d", "2d/2d"])
-    @parametrize("boundary", ["inner_dim", "tiles"])
+    @parametrize("boundary", ["inner_dim", "tiles", "used_groups", "tile_size"])
     def test_grouped_gemm_bf16_sm8x_kernel_selection(self, device, case, boundary):
-        # On SM8x an output of fewer than 96 tiles of 128 x 128 (per group in 2d/2d) with an inner
-        # dimension of at least 512 per group keeps the per-group fallback, other inputs take the
-        # CUTLASS kernel. Both sides of each bound have to give the right result, and on SM8x the
-        # fallback is recognized by the aten::mm calls it makes.
+        # On SM8x an output of fewer than 24 tiles of 128 x 128 (per group in 2d/2d) with an inner
+        # dimension of at least 512 per group keeps the per-group fallback; in 2d/2d only when
+        # the offsets give some group at least 1024 rows per group with rows. Other inputs take
+        # the CUTLASS kernel, with a 64 x 64 tile below 192 tiles of 128 x 128 and a 128 x 128
+        # tile from there on. Both sides of each bound have to give the right result, and on SM8x
+        # the fallback is recognized by the aten::mm calls it makes.
         dtype = torch.bfloat16
         groups = 2
-        # (M, K, N) of the kernel problem and whether the fallback is expected
-        if boundary == "inner_dim":
-            shapes = [(256, 512 * groups, 128, True), (256, 512 * groups - 8, 128, False)]
-        else:
-            shapes = [(95 * 128, 512 * groups, 128, True), (95 * 128 + 8, 512 * groups, 128, False)]
+        # (M, K, N) of the kernel problem, the share of the grouped dimension in group 0, and whether the fallback is expected
+        shapes = {
+            "inner_dim": [(256, 512 * groups, 128, 1.0, True), (256, 512 * groups - 8, 128, 1.0, False)],
+            "tiles": [(23 * 128, 3200, 128, 1 / 3, True), (23 * 128 + 8, 3200, 128, 1 / 3, False)],
+            "used_groups": [(256, 1536, 128, 1.0, True), (256, 1536, 128, 0.5, case == "2d/3d")],
+            "tile_size": [(191 * 128, 64, 128, 1 / 3, False), (192 * 128, 64, 128, 1 / 3, False)],
+        }[boundary]
         sm8x_kernel_available = (
             not TEST_WITH_ROCM
             and not IS_WINDOWS
             and torch.cuda.get_device_capability(device)[0] == 8
         )
-        for M, K, N, expect_fallback in shapes:
-            with self.subTest(M=M, K=K, N=N):
+        for M, K, N, share, expect_fallback in shapes:
+            with self.subTest(M=M, K=K, N=N, share=share):
                 total = K if case == "2d/2d" else M
-                offs = torch.tensor([total // 3 + 1, total], device=device, dtype=torch.int32)
+                offs = torch.tensor([int(total * share), total], device=device, dtype=torch.int32)
                 bounds = [0, *offs.tolist()]
                 if case == "2d/2d":
                     A = torch.randn(total, M, device=device, dtype=dtype).t()
