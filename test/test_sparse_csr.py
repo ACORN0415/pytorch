@@ -2,6 +2,7 @@
 # ruff: noqa: F841
 
 import functools
+import gc
 import io
 import itertools
 import operator
@@ -3146,13 +3147,22 @@ class TestSparseCSRDevice(TestCase):
         spy_c = torch.sparse_csr_tensor(c.crow_indices(), c.col_indices(), torch.ones_like(c.values()), size=c.shape)
         expected = (a @ b) * spy_c.to_dense() + c.to_dense()
         b_bytes = b.numel() * b.element_size()
-        for b_, max_growth in [(b.mT.contiguous().mT, b_bytes // 2), (b, 3 * b_bytes // 2)]:
+        # With PYTORCH_NO_CUDA_MEMORY_CACHING the allocator statistics stay at zero.
+        tracks_memory = torch.cuda.memory_allocated(device) >= b_bytes
+        # The peak is counted in copies of mat2 (32 MiB) with half a copy of margin on either
+        # side. The call allocates nothing else of that size, and the caching allocator hands
+        # out at most 2 MiB more than a request of that size asks for.
+        for b_, copies in [(b.mT.contiguous().mT, 0), (b, 1)]:
             out = c.clone()
+            gc.collect()
             torch.cuda.synchronize(device)
             torch.cuda.reset_peak_memory_stats(device)
             allocated = torch.cuda.memory_allocated(device)
             torch.sparse.sampled_addmm(c, a, b_, out=out)
-            self.assertLess(torch.cuda.max_memory_allocated(device) - allocated, max_growth)
+            torch.cuda.synchronize(device)
+            growth = torch.cuda.max_memory_allocated(device) - allocated
+            if tracks_memory:
+                self.assertLess(growth, (copies + 0.5) * b_bytes)
             self.assertEqual(out.to_dense(), expected)
 
         # Batch dimensions that cannot be walked with one stride still go through a copy.
