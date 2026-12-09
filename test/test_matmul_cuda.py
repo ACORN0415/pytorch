@@ -1443,6 +1443,44 @@ class TestMatmulCuda(InductorTestCase):
         C = torch._grouped_mm(A, B, offs=offs)
         self.assertEqual(C.float(), C_ref, atol=0.2, rtol=1.6e-2)
 
+    @parametrize("empty", ["first", "middle", "last", "all_but_one", "all", "none"])
+    @parametrize("size", ["small", "large"])
+    def test_grouped_gemm_bf16_2d_2d_empty_groups(self, device, empty, size):
+        # The output of a group without rows is zero whatever the output memory held before, and
+        # the other groups are written in full. The SM8x CUTLASS kernel zero-fills only the
+        # groups without rows; "large" makes it use several blocks per group.
+        dtype = torch.bfloat16
+        M, N = (32, 48) if size == "small" else (264, 520)
+        counts = {
+            "first": [0, 0, 24, 1, 67, 8],
+            "middle": [24, 0, 1, 0, 0, 75],
+            "last": [24, 1, 67, 8, 0, 0],
+            "all_but_one": [0, 0, 0, 100, 0, 0],
+            "all": [0, 0, 0, 0, 0, 0],
+            "none": [24, 1, 30, 8, 30, 7],
+        }[empty]
+        total = 100
+        offs = torch.tensor(counts, device=device, dtype=torch.int32).cumsum(0).to(torch.int32)
+        bounds = [0, *offs.tolist()]
+        A = torch.randn(total, M, device=device, dtype=dtype).t()
+        B = torch.randn(total, N, device=device, dtype=dtype)
+        C_ref = torch.stack([A[:, i:j].float() @ B[i:j].float() for i, j in pairwise(bounds)])
+
+        def check(C):
+            self.assertEqual(C.float(), C_ref, atol=0.2, rtol=1.6e-2)
+            for g, count in enumerate(counts):
+                if count == 0:
+                    self.assertEqual(C[g].count_nonzero().item(), 0)
+
+        out = torch.full((len(counts), M, N), float("nan"), device=device, dtype=dtype)
+        torch._grouped_mm(A, B, offs=offs, out=out)
+        check(out)
+        # Without `out` the output is uninitialized memory: let it reuse a block full of NaN.
+        del out
+        garbage = torch.full((len(counts), M, N), float("nan"), device=device, dtype=dtype)
+        del garbage
+        check(torch._grouped_mm(A, B, offs=offs))
+
     @unittest.skipIf(not TEST_WITH_ROCM and SM90OrLater, "the SM9x+ CUTLASS kernel rejects 1024 or more groups")
     @parametrize("case", ["2d/3d", "2d/2d"])
     @parametrize("groups", [1023, 1024, 1500])

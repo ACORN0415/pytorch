@@ -9,6 +9,7 @@
 #include <c10/macros/Macros.h>
 #include <c10/util/irange.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 
@@ -322,11 +323,31 @@ void bf16bf16_grouped_gemm_impl_sm90_sm100(
 }
 
 // The 2.x mainloop loads its first tiles before it checks K, so a group with
-// K == 0 would read past the end of its operands. Such a group gets no tiles;
-// the caller zero-fills the output instead.
-__global__ void skip_groups_without_k(cutlass::gemm::GemmCoord* problem_sizes) {
-  if (problem_sizes[threadIdx.x].k() == 0) {
-    problem_sizes[threadIdx.x].m() = 0;
+// K == 0 would read past the end of its operands. Such a group gets no tiles,
+// and its output, which the GEMM kernel then does not write, is zero-filled
+// here. A group with K > 0 is left alone: the GEMM kernel writes every element
+// of its output. Row y of the grid belongs to group y and each of its blocks
+// fills vectors_per_block 16-byte vectors, so the blocks of a group with
+// K > 0 return after reading its K.
+__global__ void zero_groups_without_k(
+    cutlass::gemm::GemmCoord* problem_sizes,
+    cutlass::bfloat16_t** out_ptrs,
+    int64_t vectors_per_group,
+    int64_t vectors_per_block) {
+  const int group = blockIdx.y;
+  if (problem_sizes[group].k() != 0) {
+    return;
+  }
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    problem_sizes[group].m() = 0;
+  }
+  uint4* out = reinterpret_cast<uint4*>(out_ptrs[group]);
+  const int64_t begin = blockIdx.x * vectors_per_block;
+  const int64_t end = begin + vectors_per_block < vectors_per_group
+      ? begin + vectors_per_block
+      : vectors_per_group;
+  for (int64_t i = begin + threadIdx.x; i < end; i += blockDim.x) {
+    out[i] = make_uint4(0, 0, 0, 0);
   }
 }
 
@@ -450,8 +471,26 @@ void bf16bf16_grouped_gemm_impl_sm80(
       b_row_major);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   if (K < 0) {
-    out.zero_();
-    skip_groups_without_k<<<1, group_count, 0, stream>>>(problem_sizes);
+    // The output of a group is M x N contiguous elements at a 16-byte aligned
+    // address: sm80_grouped_mm_supported takes only an N that is a multiple
+    // of a 16-byte vector, so the rows have no padding.
+    constexpr int64_t vector_elems = 16 / sizeof(Dtype);
+    TORCH_INTERNAL_ASSERT(
+        N % vector_elems == 0 && out.stride(1) == N && out.stride(2) == 1);
+    constexpr int zero_fill_threads = 256;
+    constexpr int64_t zero_fill_min_vectors_per_block = 8192;
+    constexpr int64_t zero_fill_max_blocks_per_group = 64;
+    const int64_t vectors_per_group = int64_t(M) * N / vector_elems;
+    const int64_t vectors_per_block = std::max(
+        zero_fill_min_vectors_per_block,
+        (vectors_per_group + zero_fill_max_blocks_per_group - 1) /
+            zero_fill_max_blocks_per_group);
+    const dim3 zero_fill_grid(
+        static_cast<unsigned>(
+            (vectors_per_group + vectors_per_block - 1) / vectors_per_block),
+        group_count);
+    zero_groups_without_k<<<zero_fill_grid, zero_fill_threads, 0, stream>>>(
+        problem_sizes, out_ptrs, vectors_per_group, vectors_per_block);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 
